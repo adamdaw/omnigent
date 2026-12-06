@@ -269,6 +269,8 @@ _USER_CONFIG_KEYS = frozenset(
         "custom_providers",
         "fallback_providers",
         "credential_pool_strategies",
+        "provider_routing",
+        "openrouter",
     }
 )
 

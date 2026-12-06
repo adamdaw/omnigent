@@ -557,7 +557,15 @@ def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> No
     import yaml
 
     (user_hermes / "config.yaml").write_text(
-        yaml.dump({"_config_version": 12, "model": "test-model", "providers": {"test": {}}})
+        yaml.dump(
+            {
+                "_config_version": 12,
+                "model": "test-model",
+                "providers": {"test": {}},
+                "provider_routing": {"data_collection": "deny", "sort": "throughput"},
+                "openrouter": {"response_cache": True},
+            }
+        )
     )
 
     monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
@@ -567,6 +575,8 @@ def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> No
     assert config["_config_version"] == 12
     assert config["model"] == "test-model"
     assert config["providers"] == {"test": {}}
+    assert config["provider_routing"] == {"data_collection": "deny", "sort": "throughput"}
+    assert config["openrouter"] == {"response_cache": True}
     assert config["hooks_auto_accept"] is True
 
 

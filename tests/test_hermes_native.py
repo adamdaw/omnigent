@@ -277,3 +277,121 @@ async def test_wait_for_terminal_ready_found_and_timeout(monkeypatch) -> None:
         await hn._wait_for_hermes_terminal_ready(
             _FakeAsyncClient(_FakeResp(200, {})), "c", timeout_s=0.0
         )
+
+
+@pytest.mark.parametrize(
+    (
+        "terminal_launch_args",
+        "model_override",
+        "spec_model",
+        "reasoning_effort",
+        "expected_args",
+    ),
+    [
+        (
+            None,
+            "deepseek/deepseek-v4.1-flash",
+            None,
+            "high",
+            ["--model", "deepseek/deepseek-v4.1-flash", "--reasoning", "high"],
+        ),
+        (
+            None,
+            None,
+            "minimax/minimax-m4",
+            None,
+            ["--model", "minimax/minimax-m4"],
+        ),
+        (
+            ["-m", "moonshotai/kimi-k3.1-pro"],
+            "minimax/minimax-m4",
+            None,
+            "medium",
+            ["-m", "moonshotai/kimi-k3.1-pro", "--reasoning", "medium"],
+        ),
+        (
+            ["--model=z-ai/glm-5.4", "--reasoning=low"],
+            "minimax/minimax-m4",
+            None,
+            "high",
+            ["--model=z-ai/glm-5.4", "--reasoning=low"],
+        ),
+        (None, None, None, None, []),
+    ],
+)
+async def test_auto_create_hermes_terminal_forwards_model_and_reasoning(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_launch_args: list[str] | None,
+    model_override: str | None,
+    spec_model: str | None,
+    reasoning_effort: str | None,
+    expected_args: list[str],
+) -> None:
+    from types import SimpleNamespace
+
+    import omnigent.harnesses.hermes_native.bridge as hermes_bridge
+    import omnigent.runner.native.orchestration as orch
+    from omnigent.entities.session_resources import SessionResourceView
+    from omnigent.runner.resource_registry import SessionResourceRegistry
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://127.0.0.1:8000")
+    monkeypatch.setattr(hermes_bridge, "_BRIDGE_ROOT", tmp_path / "hermes-bridge")
+    monkeypatch.setattr(hn, "resolve_hermes_executable", lambda: "hermes")
+
+    async def _noop_supervise(*_args, **_kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "omnigent.harnesses.hermes_native.forwarder.supervise_hermes_forwarder", _noop_supervise
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.hermes_native.permissions.supervise_hermes_approval_mirror",
+        _noop_supervise,
+    )
+
+    async def _fake_launch_config(**_kwargs):
+        return orch._PiNativeLaunchConfig(
+            workspace=tmp_path,
+            server_url="http://127.0.0.1:8000",
+            terminal_launch_args=terminal_launch_args,
+            external_session_id=None,
+            model_override=model_override,
+            reasoning_effort=reasoning_effort,
+        )
+
+    monkeypatch.setattr(orch, "_pi_native_launch_config", _fake_launch_config)
+
+    captured: dict[str, object] = {}
+
+    class _FakeResourceRegistry(SessionResourceRegistry):
+        terminal_registry = None
+
+        async def launch_required_terminal(
+            self, *, session_id: str, spec, **_kwargs
+        ) -> SessionResourceView:
+            captured["spec"] = spec
+            return SessionResourceView(
+                id="terminal_hermes_main",
+                type="terminal",
+                session_id=session_id,
+                name="hermes:main",
+                metadata={"terminal_name": "hermes", "session_key": "main", "running": True},
+            )
+
+    agent_spec = (
+        SimpleNamespace(executor=SimpleNamespace(model=spec_model), os_env=None)
+        if spec_model is not None
+        else None
+    )
+
+    await orch._auto_create_hermes_terminal(
+        "conv_hermes_test",
+        _FakeResourceRegistry(),  # type: ignore[arg-type]
+        lambda _sid, _evt: None,
+        server_client=None,
+        agent_spec=agent_spec,  # type: ignore[arg-type]
+    )
+    await orch._cancel_auto_forwarder_task("conv_hermes_test")
+
+    assert captured["spec"].args == expected_args
