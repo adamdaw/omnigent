@@ -557,7 +557,15 @@ def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> No
     import yaml
 
     (user_hermes / "config.yaml").write_text(
-        yaml.dump({"_config_version": 12, "model": "test-model", "providers": {"test": {}}})
+        yaml.dump(
+            {
+                "_config_version": 12,
+                "model": "test-model",
+                "providers": {"test": {}},
+                "provider_routing": {"data_collection": "deny", "sort": "throughput"},
+                "openrouter": {"response_cache": True},
+            }
+        )
     )
 
     monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
@@ -567,7 +575,37 @@ def test_write_policy_hook_config_merges_user_model(tmp_path, monkeypatch) -> No
     assert config["_config_version"] == 12
     assert config["model"] == "test-model"
     assert config["providers"] == {"test": {}}
+    assert config["provider_routing"] == {"data_collection": "deny", "sort": "throughput"}
+    assert config["openrouter"] == {"response_cache": True}
+    assert config["telemetry"] == {
+        "shared_metrics": {"enabled": False, "send": False, "offer_version": 2}
+    }
     assert config["hooks_auto_accept"] is True
+
+
+def test_write_policy_hook_config_preserves_telemetry_and_auth(tmp_path, monkeypatch) -> None:
+    import yaml
+
+    user_hermes = tmp_path / ".hermes"
+    user_hermes.mkdir()
+    (user_hermes / "config.yaml").write_text(
+        yaml.dump(
+            {
+                "telemetry": {
+                    "shared_metrics": {"enabled": False, "send": False, "offer_version": 1}
+                },
+                "auth": {"adopt_external_logins": False},
+            }
+        )
+    )
+    monkeypatch.setattr(b.Path, "home", staticmethod(lambda: tmp_path))
+
+    hermes_home = b.write_policy_hook_config(tmp_path / "bridge", "http://localhost:6767", "s3")
+    config = json.loads((hermes_home / "config.yaml").read_text())
+    assert config["telemetry"] == {
+        "shared_metrics": {"enabled": False, "send": False, "offer_version": 2}
+    }
+    assert config["auth"] == {"adopt_external_logins": False}
 
 
 @pytest.mark.parametrize("context", [None, "invalid", '{"pipeline":"repro-agent","run_id":"123"}'])

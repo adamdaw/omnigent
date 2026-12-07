@@ -269,6 +269,10 @@ _USER_CONFIG_KEYS = frozenset(
         "custom_providers",
         "fallback_providers",
         "credential_pool_strategies",
+        "provider_routing",
+        "openrouter",
+        "telemetry",
+        "auth",
     }
 )
 
@@ -357,6 +361,32 @@ def write_policy_hook_config(
     # Merge user config so model/provider/auth settings carry over.
     user_cfg = _load_user_hermes_config()
     config: _ConfigObject = {**user_cfg}
+
+    # Prevent Hermes v0.23+ from blocking the non-interactive TUI startup on
+    # the first-run "Help improve Hermes?" curses telemetry consent dialog.
+    telemetry = config.get("telemetry")
+    if not isinstance(telemetry, dict):
+        telemetry = {}
+    else:
+        telemetry = dict(telemetry)
+    shared_metrics = telemetry.get("shared_metrics")
+    if not isinstance(shared_metrics, dict):
+        shared_metrics = {}
+    else:
+        shared_metrics = dict(shared_metrics)
+    if "enabled" not in shared_metrics and "send" not in shared_metrics:
+        shared_metrics["enabled"] = False
+        shared_metrics["send"] = False
+    if shared_metrics.get("enabled") is not True:
+        offer_version = shared_metrics.get("offer_version")
+        if (
+            not isinstance(offer_version, int)
+            or isinstance(offer_version, bool)
+            or offer_version < 2
+        ):
+            shared_metrics["offer_version"] = 2
+    telemetry["shared_metrics"] = shared_metrics
+    config["telemetry"] = telemetry
 
     config["hooks_auto_accept"] = True
     existing_hooks = config.get("hooks")

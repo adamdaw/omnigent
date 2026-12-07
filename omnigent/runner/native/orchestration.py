@@ -3915,6 +3915,25 @@ async def _auto_create_hermes_terminal(
     # cursor (clear_hermes_bridge_state above) starts it at that row's first row.
     launch_epoch_s = time.time()
     hermes_args = [*(launch_config.terminal_launch_args or [])]
+    # Forward per-session model / reasoning overrides (e.g. from Polly
+    # dispatch ``args.model`` or agent spec ``executor.model``) unless the
+    # caller already pinned them in passthrough ``terminal_launch_args``.
+    if not any(
+        arg in ("--model", "-m")
+        or arg.startswith("--model=")
+        or (arg.startswith("-m") and len(arg) > 2)
+        for arg in hermes_args
+    ):
+        model = launch_config.model_override or _hermes_native_model_from_spec(agent_spec)
+        if model is not None:
+            hermes_args.extend(["--model", model])
+    if (
+        launch_config.reasoning_effort is not None
+        and not any(
+            arg == "--reasoning" or arg.startswith("--reasoning=") for arg in hermes_args
+        )
+    ):
+        hermes_args.extend(["--reasoning", launch_config.reasoning_effort])
     # Resolve the per-session HERMES_HOME early: the fork block below needs it
     # to place the cloned state.db, and the env block after needs it for the
     # HERMES_HOME env var.
@@ -7988,6 +8007,15 @@ def _pi_native_model_from_spec(agent_spec: AgentSpec | ResolvedSpec | None) -> s
     :returns: A model id, e.g. ``"databricks-claude-opus-4-7"``, or ``None``
         when the spec declares no model (Pi then uses the provider default).
     """
+    spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
+    if spec is None:
+        return None
+    model = spec.executor.model
+    return model if isinstance(model, str) and model else None
+
+
+def _hermes_native_model_from_spec(agent_spec: AgentSpec | ResolvedSpec | None) -> str | None:
+    """Read the Hermes model id to launch the native TUI with, from a spec."""
     spec = agent_spec.spec if isinstance(agent_spec, ResolvedSpec) else agent_spec
     if spec is None:
         return None
