@@ -380,7 +380,7 @@ async def test_explicit_request_allowed_when_no_catalog_is_available() -> None:
 
 
 async def test_explicit_unavailable_model_is_denied_not_substituted() -> None:
-    """An unavailable in-family model fails clearly instead of silently substituting."""
+    """An unavailable in-family model under a verified catalog fails clearly."""
     client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="would substitute"))
     req = _request(requested_model="databricks-claude-nonexistent-9")
     decision = await resolve_subagent_route(
@@ -388,6 +388,7 @@ async def test_explicit_unavailable_model_is_denied_not_substituted() -> None:
         req,
         caps=FakeCaps(routing_client=client),
         catalog={"self": [PARENT_MODEL, CLAUDE_MODEL]},
+        catalog_verified={"self": True},
     )
     assert client.calls == []
     assert decision.action == "deny"
@@ -1568,23 +1569,21 @@ async def test_explicit_request_denied_under_verified_empty_catalog_with_static_
     assert "verified model catalog lists no available models" in decision.rationale
 
 
-async def test_explicit_pi_local_models_json_in_pretooluse_hook(
+async def test_explicit_pi_local_providers_in_pretooluse_hook_ignore_server_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Hook allows declared local pi models and denies typos/empty providers even sans catalog."""
+    """Hook uses runner-reported ``pi_local_providers`` rather than server-local disk."""
+    # Server disk has a different models.json — the hook must ignore it.
     (tmp_path / "models.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "local-vllm": {"models": [{"id": "qwen38-flash-next"}]},
-                    "local-empty": {"models": []},
-                }
-            }
-        ),
+        json.dumps({"providers": {"server-only": {"models": [{"id": "server-model"}]}}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
 
+    runner_pi_providers = {
+        "local-vllm": ["qwen38-flash-next"],
+        "local-empty": [],
+    }
     client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="ignored"))
     allowed = await resolve_subagent_route(
         "conv_1",
@@ -1592,10 +1591,24 @@ async def test_explicit_pi_local_models_json_in_pretooluse_hook(
         caps=FakeCaps(routing_client=client),
         catalog={"self": [CLAUDE_MODEL]},
         catalog_verified={"self": True},
+        pi_local_providers=runner_pi_providers,
     )
     assert client.calls == []
     assert allowed.action == "allow"
     assert allowed.model == "local-vllm/qwen38-flash-next"
+
+    # Server-only local provider must NOT bypass runner's verified cloud catalog.
+    server_only_denied = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="pi", requested_model="server-only/server-model"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [CLAUDE_MODEL]},
+        catalog_verified={"self": True},
+        pi_local_providers=runner_pi_providers,
+    )
+    assert client.calls == []
+    assert server_only_denied.action == "deny"
+    assert "not available" in server_only_denied.rationale
 
     typo = await resolve_subagent_route(
         "conv_1",
@@ -1603,6 +1616,7 @@ async def test_explicit_pi_local_models_json_in_pretooluse_hook(
         caps=FakeCaps(routing_client=client),
         catalog=None,
         allow_static_fallback=False,
+        pi_local_providers=runner_pi_providers,
     )
     assert client.calls == []
     assert typo.action == "deny"
@@ -1614,7 +1628,102 @@ async def test_explicit_pi_local_models_json_in_pretooluse_hook(
         caps=FakeCaps(routing_client=client),
         catalog=None,
         allow_static_fallback=False,
+        pi_local_providers=runner_pi_providers,
     )
     assert client.calls == []
     assert empty_provider.action == "deny"
     assert "declares no models" in empty_provider.rationale
+
+
+async def test_explicit_request_not_denied_when_catalog_verified_is_omitted() -> None:
+    """Missing ``catalog_verified`` provenance defaults to unverified (never false-denies)."""
+    client = FakeRoutingClient(RoutingResult(model=PARENT_MODEL, rationale="ignored"))
+    decision = await resolve_subagent_route(
+        "conv_1",
+        _request(requested_model="claude-opus-5-5"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [PARENT_MODEL]},
+        catalog_verified=None,
+    )
+    assert client.calls == []
+    assert decision.action == "allow"
+    assert decision.model == "claude-opus-5-5"
+
+
+async def test_explicit_cross_harness_respects_counterpart_verified_provenance() -> None:
+    """Cross-harness redirects deny verified misses and fail open on unverified counterparts."""
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="ignored"))
+
+    # 1. Static fallback counterpart miss -> fails open with redirect preserving [1m].
+    static_redirect = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="codex-native", prompt=None, requested_model="claude-opus-5-5[1m]"),
+        caps=FakeCaps(routing_client=client),
+        catalog=None,
+        cross_harness=True,
+        allow_static_fallback=True,
+    )
+    assert client.calls == []
+    assert static_redirect.action == "redirect"
+    assert static_redirect.harness == "claude-native"
+    assert static_redirect.model == "claude-opus-5-5[1m]"
+
+    # 2. Unverified live counterpart (verified=False) miss -> redirects preserving [1m].
+    unverified_redirect = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="codex-native", prompt=None, requested_model="claude-opus-5-5[1m]"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"claude_code": [PARENT_MODEL]},
+        catalog_verified={"claude_code": False},
+        cross_harness=True,
+        gateway_backed=False,
+        allow_static_fallback=False,
+    )
+    assert unverified_redirect.action == "redirect"
+    assert unverified_redirect.harness == "claude-native"
+    assert unverified_redirect.model == "claude-opus-5-5[1m]"
+
+    # 3. Gateway-aliased [1m] request on unverified counterpart still aliases base id + [1m].
+    aliased_unverified = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="claude-native", requested_model=f"{GLM_MODEL}[1m]"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"codex": [GPT_MODEL]},
+        catalog_verified={"codex": False},
+        cross_harness=True,
+        gateway_backed=True,
+        allow_static_fallback=False,
+    )
+    assert aliased_unverified.action == "redirect"
+    assert aliased_unverified.harness == "codex-native"
+    assert aliased_unverified.model == f"{GLM_SERVABLE}[1m]"
+
+    # 4. Verified-empty counterpart denies clearly even when static fallback is enabled.
+    verified_empty = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="codex-native", prompt=None, requested_model=f"{CLAUDE_MODEL}[1m]"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"claude_code": []},
+        catalog_verified={"claude_code": True},
+        cross_harness=True,
+        allow_static_fallback=True,
+    )
+    assert verified_empty.action == "deny"
+    assert "verified model catalog lists no available models" in verified_empty.rationale
+
+    # 5. Verified non-empty counterpart miss denies clearly.
+    verified_miss = await resolve_subagent_route(
+        "conv_1",
+        _request(
+            harness="codex-native",
+            prompt=None,
+            requested_model="databricks-claude-missing-9",
+        ),
+        caps=FakeCaps(routing_client=client),
+        catalog={"claude_code": [PARENT_MODEL]},
+        catalog_verified={"claude_code": True},
+        cross_harness=True,
+        allow_static_fallback=True,
+    )
+    assert verified_miss.action == "deny"
+    assert "not available for harness 'claude-native'" in verified_miss.rationale

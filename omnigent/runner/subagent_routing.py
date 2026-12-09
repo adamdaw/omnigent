@@ -56,7 +56,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -713,6 +713,7 @@ async def resolve_subagent_route(
     catalog: Mapping[str, list[str]] | None = None,
     catalog_ordering: Mapping[str, bool] | None = None,
     catalog_verified: Mapping[str, bool] | None = None,
+    pi_local_providers: Mapping[str, Sequence[str]] | None = None,
     cross_harness: bool = False,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
@@ -756,6 +757,7 @@ async def resolve_subagent_route(
         cross_harness,
         catalog_ordering=catalog_ordering,
         catalog_verified=catalog_verified,
+        pi_local_providers=pi_local_providers,
         gateway_backed=gateway_backed,
         allow_static_fallback=allow_static_fallback,
     )
@@ -779,11 +781,13 @@ def _explicit_harness_candidates(
 ) -> tuple[list[str], bool]:
     """Resolve ``(models, verified)`` for explicit-model checks on *harness*.
 
-    Distinguishes three states so static/unverified fallbacks never falsely
-    reject valid subscription-CLI models while verified-empty catalogs still
-    fail clearly instead of falling back to static tables:
-    - Verified catalog row (``verified=True``, including empty ``[]``)
-    - Unverified live row or static fallback (``verified=False``)
+    Distinguishes three states so static/unverified fallbacks and payloads that
+    omit ``verified`` metadata never falsely reject valid subscription-CLI
+    models, while verified-empty catalogs still fail clearly instead of falling
+    back to static tables:
+    - Explicitly verified catalog row (``verified=True``, including empty ``[]``)
+      or an explicit caller-supplied ``available_models`` allowlist
+    - Unverified / missing-provenance live row or static fallback (``verified=False``)
     - No catalog at all (``models=[]``, ``verified=False``)
     """
     from omnigent.server.smart_routing import apply_servable_alias, catalog_worker_for_harness_any
@@ -803,20 +807,11 @@ def _explicit_harness_candidates(
         v_worker = catalog_worker_for_harness_any(
             catalog_verified.keys(), harness, allow_self=is_own_harness
         )
-        if v_worker is not None:
-            if catalog_verified[v_worker]:
-                raw = list(catalog.get(v_worker, [])) if catalog else []
-                return _prepare_live_row(raw), True
-            return list(candidates.get(harness, [])), False
-        return list(candidates.get(harness, [])), False
+        if v_worker is not None and catalog_verified[v_worker] is True:
+            raw = list(catalog.get(v_worker, [])) if catalog else []
+            return _prepare_live_row(raw), True
 
-    if catalog is not None:
-        c_worker = catalog_worker_for_harness_any(
-            catalog.keys(), harness, allow_self=is_own_harness
-        )
-        if c_worker is not None:
-            return _prepare_live_row(list(catalog[c_worker])), True
-
+    # Missing or False ``verified`` provenance is always treated as unverified.
     return list(candidates.get(harness, [])), False
 
 
@@ -827,6 +822,7 @@ def _resolve_explicit_requested_model(
     available_models: dict[str, list[str]] | None = None,
     catalog: Mapping[str, list[str]] | None = None,
     catalog_verified: Mapping[str, bool] | None = None,
+    pi_local_providers: Mapping[str, Sequence[str]] | None = None,
     cross_harness: bool,
     gateway_backed: bool,
 ) -> SubagentRouteDecision:
@@ -834,25 +830,27 @@ def _resolve_explicit_requested_model(
 
     Explicit model choices take precedence over automatic routing:
     - Invalid syntax or an incompatible harness family is denied clearly
-      (except an auto-harness ``cross_harness`` request whose model is offered
-      on the counterpart harness, which redirects there explicitly).
-    - Local ``pi`` ``provider/model`` ids configured in ``models.json`` are
-      checked first: declared local models are allowed even under cloud-only
-      catalogs, while typos or empty declared providers are denied even when
-      candidates are empty.
+      (except an auto-harness ``cross_harness`` request whose model is
+      compatible with a counterpart harness, which redirects there unless a
+      **verified** counterpart catalog excludes it).
+    - Local ``pi`` ``provider/model`` ids reported by the target runner's
+      ``models.json`` (``pi_local_providers``) are checked without reading
+      server-local disk: declared local models are allowed even under
+      cloud-only verified catalogs, while typos or declared-empty providers are
+      denied even when candidates are empty.
     - When a **verified** catalog is available for the harness, an offered
       model is honored directly (rewriting only when a gateway servable alias
       requires a different wire spelling, preserving variant suffixes like
       ``[1m]``); an unoffered model — including under a verified-empty catalog
       — is denied clearly instead of silently substituted.
-    - When only static/unverified candidates or no catalog exist for the
-      harness, a syntactically valid, family-compatible request is honored
-      without false rejection.
+    - When only static/unverified candidates, omitted ``verified`` provenance,
+      or no catalog exist for the harness, a syntactically valid,
+      family-compatible request is honored without false rejection.
     """
     assert req.requested_model is not None
     requested = req.requested_model
     from omnigent.models.model_override import (
-        check_pi_local_models_json,
+        check_pi_local_providers,
         is_pi_harness,
         model_family_mismatch,
         split_model_variant,
@@ -869,7 +867,7 @@ def _resolve_explicit_requested_model(
         )
 
     if is_pi_harness(req.harness):
-        matched_local, local_error = check_pi_local_models_json(validated)
+        matched_local, local_error = check_pi_local_providers(validated, pi_local_providers)
         if matched_local:
             if local_error is not None:
                 return SubagentRouteDecision(
@@ -884,13 +882,24 @@ def _resolve_explicit_requested_model(
 
     base_req, variant_suffix = split_model_variant(validated)
     requested_bare = _bare_id(validated)
+    aliased_base = apply_servable_alias(base_req) if gateway_backed else base_req
     mismatch = model_family_mismatch(req.harness, validated)
     if mismatch is not None:
         if cross_harness:
-            for candidate_harness in candidates:
-                if candidate_harness == req.harness:
+            counterpart_harnesses: list[str] = [h for h in candidates if h != req.harness]
+            default_counterpart = _COUNTERPART_HARNESS.get(req.harness)
+            if (
+                available_models is None
+                and default_counterpart is not None
+                and default_counterpart not in counterpart_harnesses
+            ):
+                counterpart_harnesses.append(default_counterpart)
+
+            verified_deny_rationale: str | None = None
+            for candidate_harness in counterpart_harnesses:
+                if model_family_mismatch(candidate_harness, validated) is not None:
                     continue
-                counterpart_models, _ = _explicit_harness_candidates(
+                counterpart_models, counterpart_verified = _explicit_harness_candidates(
                     candidate_harness,
                     is_own_harness=False,
                     available_models=available_models,
@@ -916,6 +925,46 @@ def _resolve_explicit_requested_model(
                             f"{candidate_harness}/{redirect_model}."
                         ),
                     )
+                if counterpart_verified:
+                    if counterpart_models:
+                        sample = ", ".join(counterpart_models[:8])
+                        suffix = (
+                            f" (+{len(counterpart_models) - 8} more)"
+                            if len(counterpart_models) > 8
+                            else ""
+                        )
+                        verified_deny_rationale = (
+                            f"Requested model {requested!r} is not available for harness "
+                            f"{candidate_harness!r}. Available models: {sample}{suffix}."
+                        )
+                    else:
+                        verified_deny_rationale = (
+                            f"Requested model {requested!r} is not available for harness "
+                            f"{candidate_harness!r}: verified model catalog lists no available "
+                            "models."
+                        )
+                    continue
+
+                redirect_model = (
+                    f"{aliased_base}{variant_suffix}"
+                    if (gateway_backed and aliased_base != base_req)
+                    else validated
+                )
+                return SubagentRouteDecision(
+                    action="redirect",
+                    model=redirect_model,
+                    harness=candidate_harness,
+                    rationale=(
+                        f"Explicitly requested model {requested} honored via "
+                        f"{candidate_harness}/{redirect_model} "
+                        "(counterpart catalog is unverified)."
+                    ),
+                )
+            if verified_deny_rationale is not None:
+                return SubagentRouteDecision(
+                    action="deny",
+                    rationale=verified_deny_rationale,
+                )
         return SubagentRouteDecision(
             action="deny",
             rationale=(
@@ -933,7 +982,6 @@ def _resolve_explicit_requested_model(
         candidates=candidates,
         gateway_backed=gateway_backed,
     )
-    aliased_base = apply_servable_alias(base_req) if gateway_backed else base_req
     matched = next((m for m in own_candidates if _bare_id(m) == requested_bare), None)
     if matched is not None:
         matched_base, _ = split_model_variant(matched)
@@ -1007,6 +1055,7 @@ async def _decide(
     *,
     catalog_ordering: Mapping[str, bool] | None = None,
     catalog_verified: Mapping[str, bool] | None = None,
+    pi_local_providers: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
 ) -> SubagentRouteDecision:
@@ -1038,6 +1087,7 @@ async def _decide(
             available_models=available_models,
             catalog=catalog,
             catalog_verified=catalog_verified,
+            pi_local_providers=pi_local_providers,
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
         )

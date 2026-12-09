@@ -1782,17 +1782,27 @@ def register_hooks_routes(
 
     async def _route_subagent_catalog(
         session_id: str,
-    ) -> tuple[dict[str, list[str]] | None, dict[str, bool] | None, dict[str, bool] | None] | None:
+    ) -> (
+        tuple[
+            dict[str, list[str]] | None,
+            dict[str, bool] | None,
+            dict[str, bool] | None,
+            dict[str, list[str]] | None,
+        ]
+        | None
+    ):
         """
-        Fetch the session's live model catalog and verification provenance.
+        Fetch the session's live model catalog, verification provenance, and
+        runner-local Pi providers from the target runner.
 
         :param session_id: Parent session/conversation id.
-        :returns: ``(catalog, ordering, verified)``, or ``None`` when the runner
-            is unreachable (callers fall back to the static table).
+        :returns: ``(catalog, ordering, verified, pi_local_providers)``, or
+            ``None`` when the runner is unreachable.
         """
         from omnigent.server.smart_routing import (
             fetch_runner_models_verified,
             fetch_runner_models_with_ordering,
+            fetch_runner_pi_local_providers,
         )
 
         try:
@@ -1803,11 +1813,12 @@ def register_hooks_routes(
                 return None
             ordered = await fetch_runner_models_with_ordering(session_id, runner_client)
             verified = await fetch_runner_models_verified(session_id, runner_client)
-            if ordered is None and verified is None:
+            pi_local_providers = await fetch_runner_pi_local_providers(session_id, runner_client)
+            if ordered is None and verified is None and pi_local_providers is None:
                 return None
             if ordered is None:
-                return ({}, {}, verified)
-            return (ordered[0], ordered[1], verified)
+                return ({}, {}, verified, pi_local_providers)
+            return (ordered[0], ordered[1], verified, pi_local_providers)
         except Exception:
             _logger.debug(
                 "route-subagent: live catalog unavailable for session=%s",
@@ -1935,7 +1946,12 @@ def register_hooks_routes(
         # a pick the workspace serves must not look unservable and get
         # substituted down a tier.
         catalog_result = await _route_subagent_catalog(session_id)
-        catalog, catalog_ordering, catalog_verified = catalog_result or (None, None, None)
+        catalog, catalog_ordering, catalog_verified, pi_local_providers = catalog_result or (
+            None,
+            None,
+            None,
+            None,
+        )
         decision = await resolve_subagent_route(
             session_id,
             route_request,
@@ -1943,6 +1959,7 @@ def register_hooks_routes(
             catalog=catalog,
             catalog_ordering=catalog_ordering,
             catalog_verified=catalog_verified,
+            pi_local_providers=pi_local_providers,
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
             allow_static_fallback=gateway_backed,

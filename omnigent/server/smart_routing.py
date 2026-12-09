@@ -17,7 +17,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -336,10 +336,11 @@ RUNNER_CATALOG_TTL_S = 300.0
 
 @dataclass(frozen=True)
 class _RunnerCatalogSnapshot:
-    """Parsed runner catalog plus per-worker verification provenance."""
+    """Parsed runner catalog plus per-worker verification and local pi providers."""
 
     models: dict[str, list[_RunnerModel]]
     verified: dict[str, bool]
+    pi_local_providers: dict[str, list[str]] = field(default_factory=dict)
 
 
 #: session id → (monotonic deadline, snapshot). Process-local, like every other
@@ -404,7 +405,9 @@ async def _fetch_runner_catalog_snapshot(
             lambda _task, sid=session_id: _runner_catalog_inflight.pop(sid, None)
         )
     snapshot = await asyncio.shield(inflight)
-    if snapshot is not None and (snapshot.models or any(snapshot.verified.values())):
+    if snapshot is not None and (
+        snapshot.models or any(snapshot.verified.values()) or snapshot.pi_local_providers
+    ):
         _runner_catalog_cache[session_id] = (time.monotonic() + RUNNER_CATALOG_TTL_S, snapshot)
     return snapshot
 
@@ -430,22 +433,39 @@ async def _fetch_runner_catalog(
     return snapshot.models
 
 
+def _parse_pi_local_providers(raw: object) -> dict[str, list[str]]:
+    """Parse runner-reported ``pi_local_providers`` (preserving empty lists)."""
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, list[str]] = {}
+    for provider_name, model_ids in raw.items():
+        if not isinstance(provider_name, str) or not provider_name:
+            continue
+        if not isinstance(model_ids, list):
+            continue
+        parsed[provider_name] = [
+            model_id for model_id in model_ids if isinstance(model_id, str) and model_id
+        ]
+    return parsed
+
+
 async def _load_runner_catalog(
     session_id: str,
     runner_client: httpx.AsyncClient,
 ) -> _RunnerCatalogSnapshot | None:
     """Fetch live model availability from the runner's ``/v1/sessions/{id}/models`` endpoint.
 
-    Parses the ``sys_list_models``-shaped catalog while retaining compatibility
-    and verification metadata. Models with provider-relative cost metadata are
-    ordered economy → standard → premium; catalog order remains the
-    deterministic tie-breaker.
+    Parses the ``sys_list_models``-shaped catalog while retaining compatibility,
+    verification provenance (missing ``verified`` defaults to ``False``), and
+    runner-local ``pi_local_providers``. Models with provider-relative cost
+    metadata are ordered economy → standard → premium; catalog order remains
+    the deterministic tie-breaker.
 
     :param session_id: Session/conversation identifier.
     :param runner_client: Async HTTP client pointed at the runner.
-    :returns: Snapshot with worker models and per-worker ``verified`` flags, or
-        ``None`` when the endpoint is unavailable or the response cannot be
-        parsed.
+    :returns: Snapshot with worker models, per-worker ``verified`` flags, and
+        runner-local ``pi_local_providers``, or ``None`` when the endpoint is
+        unavailable or the response cannot be parsed.
     """
     import httpx as _httpx
 
@@ -459,8 +479,12 @@ async def _load_runner_catalog(
         )
         return None
 
-    workers: dict[str, Any] = payload.get("workers", {})
-    if not workers:
+    if not isinstance(payload, dict):
+        return None
+    pi_local_providers = _parse_pi_local_providers(payload.get("pi_local_providers"))
+    workers_raw = payload.get("workers", {})
+    workers: dict[str, Any] = workers_raw if isinstance(workers_raw, dict) else {}
+    if not workers and not pi_local_providers:
         return None
 
     result: dict[str, list[_RunnerModel]] = {}
@@ -468,8 +492,10 @@ async def _load_runner_catalog(
     for worker_name, row in workers.items():
         if not isinstance(row, dict):
             continue
-        if isinstance(row.get("verified"), bool):
-            verified[worker_name] = row["verified"]
+        # Missing or non-boolean ``verified`` metadata is treated as unverified
+        # (``False``) so an older/incomplete payload never becomes an
+        # authoritative deny allowlist.
+        verified[worker_name] = row.get("verified") is True
         models_raw = row.get("models", [])
         if not isinstance(models_raw, list):
             continue
@@ -509,9 +535,13 @@ async def _load_runner_catalog(
         models = [model for _, model in ordered_models]
         if models:
             result[worker_name] = models
-    if not result and not any(verified.values()):
+    if not result and not any(verified.values()) and not pi_local_providers:
         return None
-    return _RunnerCatalogSnapshot(models=result, verified=verified)
+    return _RunnerCatalogSnapshot(
+        models=result,
+        verified=verified,
+        pi_local_providers=pi_local_providers,
+    )
 
 
 async def fetch_runner_models(
@@ -548,6 +578,17 @@ async def fetch_runner_models_verified(
     if snapshot is None or not snapshot.verified:
         return None
     return dict(snapshot.verified)
+
+
+async def fetch_runner_pi_local_providers(
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+) -> dict[str, list[str]] | None:
+    """Return runner-local Pi provider declarations from the runner catalog."""
+    snapshot = await _fetch_runner_catalog_snapshot(session_id, runner_client)
+    if snapshot is None or not snapshot.pi_local_providers:
+        return None
+    return {provider: list(models) for provider, models in snapshot.pi_local_providers.items()}
 
 
 def _flatten_models(available_models: dict[str, list[str]]) -> list[str]:

@@ -722,3 +722,132 @@ def test_routed_model_report_requires_strict_bool_applied(payload: dict[str, Any
     """Non-boolean or missing ``applied`` is rejected instead of collapsing to ``routed=True``."""
     resp = httpx.Response(202, json=payload)
     assert tool_dispatch._routed_model_report(resp, None) is None
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_checks_real_list_models_for_worker_via_provider_http(
+    tmp_path: Path,
+) -> None:
+    """Exercise ``sys_session_create`` through real ``list_models_for_worker`` + HTTP mock."""
+    from omnigent.models import model_catalog
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    (tmp_path / "claude_worker.yaml").write_text(
+        "name: claude_worker\nprompt: help\nexecutor:\n  harness: claude-native\n",
+        encoding="utf-8",
+    )
+    posts: list[httpx.Request] = []
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/info":
+            return httpx.Response(200, json={"session_bundle_model_override": True})
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            posts.append(request)
+            return httpx.Response(201, json={"session_id": "conv_child", "agent_id": "ag_new"})
+        return httpx.Response(404)
+
+    provider = model_catalog.ResolvedModelProvider(
+        kind="key",
+        family="anthropic",
+        base_url="https://api.anthropic.test",
+        api_key="test-key",
+    )
+    provider_transport = httpx.MockTransport(
+        lambda req: httpx.Response(
+            200,
+            json={"data": [{"id": "claude-sonnet-4-6"}]},
+            request=req,
+        )
+    )
+    real_httpx_client = httpx.Client
+
+    def _patched_client(*args: Any, **kwargs: Any) -> httpx.Client:
+        kwargs["transport"] = provider_transport
+        return real_httpx_client(*args, **kwargs)
+
+    model_catalog.clear_model_catalog_cache()
+    try:
+        with (
+            patch.object(model_catalog, "resolve_model_provider", return_value=provider),
+            patch.object(model_catalog.httpx, "Client", side_effect=_patched_client),
+        ):
+            async with httpx.AsyncClient(
+                transport=httpx.MockTransport(_server_handler), base_url="http://server"
+            ) as client:
+                rejected_raw = await execute_tool(
+                    tool_name="sys_session_create",
+                    arguments=json.dumps(
+                        {
+                            "config_path": "claude_worker.yaml",
+                            "model": "claude-nonexistent-9",
+                        }
+                    ),
+                    server_client=client,
+                    conversation_id=PARENT_ID,
+                    runner_workspace=tmp_path,
+                )
+    finally:
+        model_catalog.clear_model_catalog_cache()
+
+    assert posts == []
+    assert "not available" in json.loads(rejected_raw)["error"]
+    assert "claude-sonnet-4-6" in json.loads(rejected_raw)["error"]
+
+
+@pytest.mark.asyncio
+async def test_runner_session_models_route_includes_pi_local_providers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runner ``GET /v1/sessions/{id}/models`` publishes runner-local ``pi_local_providers``."""
+    from fastapi import FastAPI
+
+    from omnigent.runner.model_option_routes import register_model_option_routes
+
+    (tmp_path / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "runner-vllm": {"models": [{"id": "qwen38-flash-next"}]},
+                    "runner-empty": {"models": []},
+                    "creds-only": {"baseUrl": "http://localhost:8080"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+
+    app = FastAPI()
+
+    async def _no_spec(_sid: str) -> Any:
+        return None
+
+    async def _noop(*_args: Any, **_kwargs: Any) -> Any:
+        return []
+
+    register_model_option_routes(
+        app,
+        _claude_model_options_rows={},
+        _codex_native_model_options=_noop,
+        _opencode_native_model_options=_noop,
+        _resolve_session_agent_spec=_no_spec,
+        _resolve_session_claude_launch_config=_no_spec,
+        _resolve_session_skills=_noop,
+        _session_cursor_model_names={},
+        _session_harness_name=lambda _sid: None,
+        _session_spec_cache={},
+        server_client=httpx.AsyncClient(base_url="http://server"),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        resp = await client.get("/v1/sessions/conv_1/models")
+
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "workers": {},
+        "pi_local_providers": {
+            "runner-vllm": ["qwen38-flash-next"],
+            "runner-empty": [],
+        },
+    }

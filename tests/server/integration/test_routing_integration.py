@@ -9,6 +9,7 @@ fail-mode knob, and the decision cache.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
@@ -2627,4 +2628,180 @@ async def test_routing_report_preserves_applied_spelling_and_unapplied_prior_mod
         "picked_model": "databricks-glm-5-2",
         "applied": False,
         "model": "system.ai.glm-5-2",
+    }
+
+
+async def test_route_subagent_hook_uses_runner_pi_providers_not_server_disk(
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``/hooks/route-subagent`` validates Pi local models via runner payload, not server disk."""
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.smart_routing import invalidate_runner_catalog
+
+    # Server host has a distinct models.json that must never be consulted for remote runners.
+    (tmp_path / "models.json").write_text(
+        json.dumps({"providers": {"server-only": {"models": [{"id": "server-model"}]}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+
+    agent = await create_test_agent(client, name="hook-runner-pi-locality")
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "subagent_routing_override": "on"},
+    )
+    assert created.status_code == 201, created.text
+    session_id = str(created.json()["id"])
+    invalidate_runner_catalog(session_id)
+
+    class _FakeRunner:
+        async def get(self, path: str, *, timeout: float) -> httpx.Response:
+            del timeout
+            assert path == f"/v1/sessions/{session_id}/models"
+            return httpx.Response(
+                200,
+                json={
+                    "workers": {"self": {"verified": True, "models": [{"id": ROUTED_MODEL}]}},
+                    "pi_local_providers": {
+                        "runner-vllm": ["qwen38-flash-next"],
+                        "runner-empty": [],
+                    },
+                },
+                request=httpx.Request("GET", f"http://runner{path}"),
+            )
+
+    async def _get_runner(*_args: Any, **_kwargs: Any) -> Any:
+        return _FakeRunner()
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=None)),
+        patch.object(sessions_facade, "_get_runner_client", _get_runner),
+    ):
+        allowed = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "pi",
+                "requested_model": "runner-vllm/qwen38-flash-next",
+            },
+        )
+        typo = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "pi",
+                "requested_model": "runner-vllm/qwen38-typo",
+            },
+        )
+        empty_provider = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "pi",
+                "requested_model": "runner-empty/any-model",
+            },
+        )
+        server_only = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "pi",
+                "requested_model": "server-only/server-model",
+            },
+        )
+
+    assert allowed.json()["action"] == "allow"
+    assert allowed.json()["model"] == "runner-vllm/qwen38-flash-next"
+    assert typo.json()["action"] == "deny"
+    assert "not configured under pi provider 'runner-vllm'" in typo.json()["rationale"]
+    assert empty_provider.json()["action"] == "deny"
+    assert "declares no models" in empty_provider.json()["rationale"]
+    assert server_only.json()["action"] == "deny"
+    assert "not available" in server_only.json()["rationale"]
+
+
+async def test_route_subagent_hook_treats_omitted_verified_as_unverified(
+    client: httpx.AsyncClient,
+) -> None:
+    """Runner ``/models`` payloads omitting ``verified`` never act as a deny allowlist."""
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.smart_routing import invalidate_runner_catalog
+
+    agent = await create_test_agent(client, name="hook-omitted-verified")
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "subagent_routing_override": "on"},
+    )
+    assert created.status_code == 201, created.text
+    session_id = str(created.json()["id"])
+    invalidate_runner_catalog(session_id)
+
+    class _LegacyRunner:
+        async def get(self, path: str, *, timeout: float) -> httpx.Response:
+            del timeout
+            assert path == f"/v1/sessions/{session_id}/models"
+            # Older runner payload: models listed without a boolean ``verified`` flag.
+            return httpx.Response(
+                200,
+                json={"workers": {"self": {"models": [{"id": GPT_MODEL}]}}},
+                request=httpx.Request("GET", f"http://runner{path}"),
+            )
+
+    async def _get_runner(*_args: Any, **_kwargs: Any) -> Any:
+        return _LegacyRunner()
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=None)),
+        patch.object(sessions_facade, "_get_runner_client", _get_runner),
+    ):
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "codex-native",
+                "requested_model": "gpt-6-astra",
+            },
+        )
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["action"] == "allow"
+    assert body["model"] == "gpt-6-astra"
+
+
+async def test_native_dispatch_report_uses_applied_alias_and_preserves_prior_model(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Applied native alias is reported verbatim; unapplied follow-up keeps prior model."""
+    child, conv_store = await _native_child(client, db_uri, agent_name="routing-native-alias")
+    orchestration_module._model_options_cache[child.id] = [
+        {"id": "opus", "model": ROUTED_MODEL},
+        {"id": "sonnet", "model": LLM_PICKED_MODEL},
+    ]
+    results: list[Any] = []
+    try:
+        await _dispatch_native_turn(child, conv_store, model=ROUTED_MODEL, results=results)
+        first = conv_store.get_conversation(child.id)
+        assert first is not None
+        # Second turn: pane accepts ``LLM_PICKED_MODEL`` via its ``sonnet`` alias.
+        await _dispatch_native_turn(first, conv_store, model=LLM_PICKED_MODEL, results=results)
+        second = conv_store.get_conversation(child.id)
+        assert second is not None
+        # Third turn: unapplicable pick preserves the pre-decision model instead of null.
+        await _dispatch_native_turn(second, conv_store, model=GPT_MODEL, results=results)
+    finally:
+        orchestration_module._model_options_cache.pop(child.id, None)
+
+    assert results[1].model_routing == {
+        "picked_model": LLM_PICKED_MODEL,
+        "applied": True,
+        "model": "sonnet",
+    }
+    assert results[2].model_routing == {
+        "picked_model": GPT_MODEL,
+        "applied": False,
+        "model": LLM_PICKED_MODEL,
     }
