@@ -291,30 +291,9 @@ async def test_same_family_pick_rewrites() -> None:
     assert len(decision.decision_id) == 36
 
 
-@pytest.mark.parametrize(
-    ("picked", "note", "recorded_override"),
-    [
-        # The router happened to pick the arm the spawn named: honored by
-        # coincidence, and an honored ask is just the model.
-        (GLM_SERVABLE, "honored — the router picked the same arm", None),
-        # It picked another: the router's pick is applied and the ask is
-        # recorded as the override attempt.
-        (GPT_MODEL, "overridden — the router picked system.ai.gpt-5-5", GLM_SERVABLE),
-    ],
-    ids=["match", "mismatch"],
-)
-async def test_an_explicit_in_family_ask_is_still_routed(
-    picked: str,
-    note: str,
-    recorded_override: str | None,
-) -> None:
-    """An explicit ask never short-circuits the router.
-
-    The spawn names a routable arm, so the old policy honored it without
-    asking. Strict adherence means the router still decides: the ask only
-    words the rationale, and it lands only when the pick agrees.
-    """
-    client = FakeRoutingClient(RoutingResult(model=picked, rationale="default arm"))
+async def test_explicit_in_family_request_honored_without_calling_router() -> None:
+    """An explicit, available model choice takes precedence over Smart Routing."""
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
     req = _request(harness="codex-native", prompt=None, requested_model=GLM_SERVABLE)
     decision = await resolve_subagent_route(
         "conv_1",
@@ -322,31 +301,29 @@ async def test_an_explicit_in_family_ask_is_still_routed(
         caps=FakeCaps(routing_client=client),
         catalog={"self": [GPT_MODEL, GLM_MODEL]},
     )
-    assert len(client.calls) == 1
-    assert decision.action == "rewrite"
-    assert decision.model == picked
-    # The router's own rationale stays first and intact.
-    assert decision.rationale == f"default arm Spawn requested {GLM_SERVABLE}; {note}."
-    assert decision_record(req, decision).attempted_override == recorded_override
+    assert client.calls == []
+    assert decision.action == "allow"
+    assert decision.model == GLM_SERVABLE
+    assert "honored" in decision.rationale
+    assert decision_record(req, decision).attempted_override is None
 
 
-async def test_the_router_is_called_even_when_the_spawn_names_a_model() -> None:
-    """Regression: a ``requested_model`` used to skip ``client.route`` entirely,
-    so every rationale read "it is a routable arm" and no rule trace existed."""
-    client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="deep reasoning"))
+async def test_explicit_claude_request_skips_router_even_when_router_prefers_other() -> None:
+    client = FakeRoutingClient(RoutingResult(model=PARENT_MODEL, rationale="cheap default"))
     decision = await resolve_subagent_route(
         "conv_1",
         _request(requested_model=CLAUDE_MODEL),
         caps=FakeCaps(routing_client=client),
     )
-    assert len(client.calls) == 1
-    assert decision.rationale.startswith("deep reasoning")
-    assert "it is a routable arm" not in decision.rationale
+    assert client.calls == []
+    assert decision.action == "allow"
+    assert decision.model == CLAUDE_MODEL
+    assert "honored" in decision.rationale
 
 
-async def test_an_ask_matches_the_pick_on_the_bare_arm() -> None:
-    """Any spelling of the ask compares against the arm the router picked."""
-    client = FakeRoutingClient(RoutingResult(model=GLM_SERVABLE, rationale="delegate down"))
+async def test_explicit_request_rewrites_only_when_gateway_servable_alias_differs() -> None:
+    """Gateway-backed codex rewrites ``databricks-glm-5-2`` to servable ``system.ai.glm-5-2``."""
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
     req = _request(harness="codex-native", prompt=None, requested_model=GLM_MODEL)
     decision = await resolve_subagent_route(
         "conv_1",
@@ -354,100 +331,82 @@ async def test_an_ask_matches_the_pick_on_the_bare_arm() -> None:
         caps=FakeCaps(routing_client=client),
         catalog={"self": [GPT_MODEL, GLM_MODEL]},
     )
+    assert client.calls == []
+    assert decision.action == "rewrite"
     assert decision.model == GLM_SERVABLE
     assert "honored" in decision.rationale
     assert decision_record(req, decision).attempted_override is None
 
 
-async def test_a_long_context_suffix_is_the_same_arm() -> None:
-    """``[1m]`` names a context window, not another arm."""
-    client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="deep reasoning"))
+async def test_explicit_long_context_suffix_is_preserved_verbatim() -> None:
+    """``[1m]`` names a context window variant and is preserved on explicit allow."""
+    client = FakeRoutingClient(RoutingResult(model=PARENT_MODEL, rationale="cheap default"))
     req = _request(requested_model=f"{CLAUDE_MODEL}[1m]")
     decision = await resolve_subagent_route("conv_1", req, caps=FakeCaps(routing_client=client))
+    assert client.calls == []
+    assert decision.action == "allow"
+    assert decision.model == f"{CLAUDE_MODEL}[1m]"
     assert "honored" in decision.rationale
     assert decision_record(req, decision).attempted_override is None
 
 
-@pytest.mark.parametrize(
-    ("picked", "harness", "cross_harness", "expected_action", "rationale_head"),
-    [
-        # The router keeping the parent model still answers the ask.
-        (PARENT_MODEL, None, False, "allow", "parent model fits"),
-        # A cross-harness pick the spawn asked for is still the ask, honored.
-        (GPT_MODEL, "codex", True, "redirect", "narrow change"),
-    ],
-    ids=["allow", "redirect"],
-)
-async def test_a_matching_ask_is_honored_on_every_action(
-    picked: str,
-    harness: str | None,
-    cross_harness: bool,
-    expected_action: str,
-    rationale_head: str,
-) -> None:
-    """Honoring is about agreement, not about the verdict's shape.
-
-    ``rewrite`` is covered by the strict-adherence matrix above; these are the
-    two other actions a matching ask can ride, and both must read the same.
-    """
-    client = FakeRoutingClient(
-        RoutingResult(model=picked, rationale=rationale_head, harness=harness)
-    )
-    req = _request(requested_model=picked)
-    decision = await resolve_subagent_route(
-        "conv_1", req, caps=FakeCaps(routing_client=client), cross_harness=cross_harness
-    )
-    assert decision.action == expected_action
-    assert decision.rationale == (
-        f"{rationale_head} Spawn requested {picked}; honored — the router picked the same arm."
-    )
-    assert decision_record(req, decision).attempted_override is None
-
-
-async def test_a_deny_claims_nothing_about_the_ask() -> None:
-    """Nothing spawned, so there is no ask to call honored or overridden."""
-    client = FakeRoutingClient(
-        RoutingResult(model="databricks-kimi-k2", rationale="unavailable", harness="claude-sdk")
-    )
-    decision = await resolve_subagent_route(
-        "conv_1",
-        _request(requested_model=CLAUDE_MODEL),
-        caps=FakeCaps(routing_client=client),
-    )
-    assert decision.action == "deny"
-    assert "honored" not in decision.rationale
-    assert "overridden" not in decision.rationale
-
-
-@pytest.mark.parametrize(
-    "client",
-    [
-        FakeRoutingClient(error=RuntimeError("router down")),
-        FakeRoutingClient(None, last_error="menu mismatch"),
-        None,
-    ],
-    ids=["outage", "no-verdict", "no-client"],
-)
-async def test_fail_open_leaves_the_spawn_on_the_model_it_asked_for(
-    client: FakeRoutingClient | None,
-) -> None:
-    """A router outage allows the spawn with no model, so the hook leaves
-    ``tool_input`` alone and the spawn runs on exactly what it named — the
-    audit record has to say so rather than name the inherited model."""
-    req = _request(requested_model=GLM_SERVABLE)
-    decision = await resolve_subagent_route("conv_1", req, caps=FakeCaps(routing_client=client))
+async def test_explicit_request_honored_even_when_router_is_down_or_unconfigured() -> None:
+    """Explicit valid choices do not depend on router health."""
+    req = _request(requested_model=CLAUDE_MODEL)
+    decision = await resolve_subagent_route("conv_1", req, caps=FakeCaps(routing_client=None))
     assert decision.action == "allow"
-    assert decision.model is None
-    assert "honored" not in decision.rationale
+    assert decision.model == CLAUDE_MODEL
+    assert "honored" in decision.rationale
     record = decision_record(req, decision)
-    assert record.model == GLM_SERVABLE
-    assert record.applied is False
+    assert record.model == CLAUDE_MODEL
     assert record.attempted_override is None
 
 
-async def test_a_cross_family_ask_on_an_auto_session_is_not_honored_in_place() -> None:
-    """Auto-harness candidates span both families, but a rewrite runs
-    in-place — a codex spawn must never be handed a claude arm to run."""
+async def test_explicit_request_allowed_when_no_catalog_is_available() -> None:
+    """Off-gateway with no live catalog, a valid in-family request is not falsely denied."""
+    client = FakeRoutingClient(RoutingResult(model=PARENT_MODEL, rationale="ignored"))
+    req = _request(requested_model="claude-opus-5-5")
+    decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        gateway_backed=False,
+        allow_static_fallback=False,
+    )
+    assert client.calls == []
+    assert decision.action == "allow"
+    assert decision.model == "claude-opus-5-5"
+    assert "no live model catalog" in decision.rationale
+
+
+async def test_explicit_unavailable_model_is_denied_not_substituted() -> None:
+    """An unavailable in-family model fails clearly instead of silently substituting."""
+    client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="would substitute"))
+    req = _request(requested_model="databricks-claude-nonexistent-9")
+    decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [PARENT_MODEL, CLAUDE_MODEL]},
+    )
+    assert client.calls == []
+    assert decision.action == "deny"
+    assert decision.model is None
+    assert "not available" in decision.rationale
+    assert "databricks-claude-nonexistent-9" in decision.rationale
+
+
+async def test_explicit_invalid_model_syntax_is_denied() -> None:
+    client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="would substitute"))
+    req = _request(requested_model="--evil-flag")
+    decision = await resolve_subagent_route("conv_1", req, caps=FakeCaps(routing_client=client))
+    assert client.calls == []
+    assert decision.action == "deny"
+    assert "invalid" in decision.rationale
+
+
+async def test_explicit_cross_family_request_on_auto_session_redirects_when_offered() -> None:
+    """Auto-harness sessions redirect an explicit counterpart-family request."""
     client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
     decision = await resolve_subagent_route(
         "conv_1",
@@ -455,14 +414,14 @@ async def test_a_cross_family_ask_on_an_auto_session_is_not_honored_in_place() -
         caps=FakeCaps(routing_client=client),
         cross_harness=True,
     )
-    assert decision.action == "rewrite"
-    assert decision.model == GPT_MODEL
-    assert len(client.calls) == 1
-    assert f"Spawn requested {CLAUDE_MODEL}; overridden" in decision.rationale
+    assert client.calls == []
+    assert decision.action == "redirect"
+    assert decision.harness == "claude-native"
+    assert decision.model == CLAUDE_MODEL
 
 
-async def test_an_out_of_family_ask_is_routed_over_and_recorded() -> None:
-    """A codex spawn asking for a claude arm gets routed; the ask is recorded."""
+async def test_explicit_incompatible_family_request_is_denied_not_substituted() -> None:
+    """A pinned codex spawn asking for a claude model is denied clearly."""
     client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
     req = _request(harness="codex-native", prompt=None, requested_model=CLAUDE_MODEL)
     decision = await resolve_subagent_route(
@@ -471,11 +430,11 @@ async def test_an_out_of_family_ask_is_routed_over_and_recorded() -> None:
         caps=FakeCaps(routing_client=client),
         catalog={"self": [GPT_MODEL, GLM_MODEL]},
     )
-    assert decision.action == "rewrite"
-    assert decision.model == GPT_MODEL
-    assert len(client.calls) == 1  # not honored — routed normally
-    assert f"overridden — the router picked {GPT_MODEL}" in decision.rationale
-    assert decision_record(req, decision).attempted_override == CLAUDE_MODEL
+    assert client.calls == []
+    assert decision.action == "deny"
+    assert decision.model is None
+    assert "incompatible" in decision.rationale
+    assert CLAUDE_MODEL in decision.rationale
 
 
 async def test_raw_model_is_omitted_when_it_matches_the_resolved_model() -> None:

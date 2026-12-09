@@ -99,6 +99,16 @@ HOOK_REQUEST_TIMEOUT_S = 15.0
 #: a new column or a transcript scan.
 ROUTING_DECISION_LABEL_KEY = "omnigent.routing.decision_id"
 
+#: Labels recording what a routing decision picked and whether the session took
+#: it ("1"/"0"). Stamped with the decision label; absent on older decisions.
+ROUTING_PICKED_MODEL_LABEL_KEY = "omnigent.routing.picked_model"
+ROUTING_APPLIED_LABEL_KEY = "omnigent.routing.applied"
+
+#: Conversation label set when the dispatching caller named the child's model
+#: (``sys_session_send`` ``args.model``). Smart Routing leaves such a model
+#: alone; an inherited parent model carries no label and is still routable.
+EXPLICIT_MODEL_LABEL_KEY = "omnigent.dispatch.explicit_model"
+
 #: Conversation label fingerprinting the prompt a create-time route scored.
 #: A native Smart Routing create routes the prompt the user typed on the
 #: landing screen, and that same prompt is then submitted inside the harness —
@@ -325,10 +335,10 @@ class SubagentRouteRequest:
     :param parent_model: Model the parent session runs on, e.g.
         ``"databricks-claude-sonnet-4-6"``.
     :param requested_model: Model the spawning agent explicitly asked for
-        in the spawn arguments, if any. Never bypasses the router: the
-        router always decides, the ask is called honored only when the
-        pick names the same arm, and a mismatch is recorded as
-        ``attempted_override``.
+        in the spawn arguments, if any. Takes precedence over automatic
+        routing: a valid, available request is honored without consulting the
+        router, while an invalid, incompatible, or unavailable request is
+        denied with a clear error instead of silently substituted.
     """
 
     harness: str
@@ -744,6 +754,107 @@ async def resolve_subagent_route(
     return decision
 
 
+def _resolve_explicit_requested_model(
+    req: SubagentRouteRequest,
+    candidates: Mapping[str, list[str]],
+    *,
+    cross_harness: bool,
+    gateway_backed: bool,
+) -> SubagentRouteDecision:
+    """Validate and honor an explicitly requested subagent model.
+
+    Explicit model choices take precedence over automatic routing:
+    - Invalid syntax or an incompatible harness family is denied clearly
+      (except an auto-harness ``cross_harness`` request whose model is offered
+      on the counterpart harness, which redirects there explicitly).
+    - When candidates are known for the harness, an offered model is honored
+      directly (rewriting only when a gateway servable alias requires a
+      different wire spelling); an unoffered model is denied clearly instead
+      of silently substituted.
+    - When no candidates could be enumerated for the harness, a syntactically
+      valid, family-compatible request is allowed unchanged.
+    """
+    assert req.requested_model is not None
+    requested = req.requested_model
+    from omnigent.models.model_override import model_family_mismatch, validate_model_override
+    from omnigent.server.smart_routing import _bare_id, apply_servable_alias
+
+    try:
+        validated = validate_model_override(requested)
+    except ValueError as exc:
+        return SubagentRouteDecision(
+            action="deny",
+            rationale=f"Requested model {requested!r} is invalid: {exc}",
+        )
+
+    requested_bare = _bare_id(validated)
+    mismatch = model_family_mismatch(req.harness, validated)
+    if mismatch is not None:
+        if cross_harness:
+            for candidate_harness, models in candidates.items():
+                if candidate_harness == req.harness:
+                    continue
+                matched = next((m for m in models if _bare_id(m) == requested_bare), None)
+                if matched is not None:
+                    return SubagentRouteDecision(
+                        action="redirect",
+                        model=matched,
+                        harness=candidate_harness,
+                        rationale=(
+                            f"Explicitly requested model {requested} honored via "
+                            f"{candidate_harness}/{matched}."
+                        ),
+                    )
+        return SubagentRouteDecision(
+            action="deny",
+            rationale=(
+                f"Requested model {requested!r} is incompatible with harness "
+                f"{req.harness!r}: {mismatch}"
+            ),
+        )
+
+    own_candidates = candidates.get(req.harness, [])
+    if own_candidates:
+        matched = next((m for m in own_candidates if _bare_id(m) == requested_bare), None)
+        if matched is None:
+            sample = ", ".join(own_candidates[:8])
+            suffix = f" (+{len(own_candidates) - 8} more)" if len(own_candidates) > 8 else ""
+            return SubagentRouteDecision(
+                action="deny",
+                rationale=(
+                    f"Requested model {requested!r} is not available for harness "
+                    f"{req.harness!r}. Available models: {sample}{suffix}."
+                ),
+            )
+        # Preserve variant suffixes like ``[1m]`` verbatim on allow; only
+        # rewrite when gateway aliasing requires a distinct servable wire id
+        # (e.g. ``databricks-glm-5-2`` -> ``system.ai.glm-5-2``).
+        if gateway_backed and apply_servable_alias(validated) == matched and matched != validated:
+            return SubagentRouteDecision(
+                action="rewrite",
+                model=matched,
+                rationale=(
+                    f"Explicitly requested model {requested} honored (servable as {matched})."
+                ),
+            )
+        # Preserve an exact or variant-suffixed request unchanged.
+        kept = validated if "[" in validated else matched
+        return SubagentRouteDecision(
+            action="allow",
+            model=kept,
+            rationale=f"Explicitly requested model {requested} honored.",
+        )
+
+    return SubagentRouteDecision(
+        action="allow",
+        model=validated,
+        rationale=(
+            f"Explicitly requested model {requested} honored "
+            "(no live model catalog available to verify)."
+        ),
+    )
+
+
 async def _decide(
     session_id: str,
     req: SubagentRouteRequest,
@@ -761,6 +872,28 @@ async def _decide(
             action="allow",
             rationale="Fork keeps the parent's model; forks are not routed",
             model=req.parent_model,
+        )
+
+    candidates = (
+        available_models
+        if available_models is not None
+        else candidate_models(
+            req.harness,
+            cross_harness=cross_harness,
+            catalog=catalog,
+            allow_static_fallback=allow_static_fallback,
+            gateway_backed=gateway_backed,
+        )
+    )
+
+    # Explicit model choices take precedence over automatic routing: validate
+    # and honor (or deny clearly) before consulting any routing backend.
+    if req.requested_model is not None:
+        return _resolve_explicit_requested_model(
+            req,
+            candidates,
+            cross_harness=cross_harness,
+            gateway_backed=gateway_backed,
         )
 
     # Always a task to score: a codex spawn with no prompt and no name routes
@@ -782,25 +915,9 @@ async def _decide(
     if select_router(backends, gateway_backed=gateway_backed) is None:
         return _unavailable_decision("no routing client configured")
 
-    candidates = (
-        available_models
-        if available_models is not None
-        else candidate_models(
-            req.harness,
-            cross_harness=cross_harness,
-            catalog=catalog,
-            allow_static_fallback=allow_static_fallback,
-            gateway_backed=gateway_backed,
-        )
-    )
     if not candidates:
         return _unavailable_decision(f"no candidate models for harness {req.harness}")
 
-    # An explicit ``requested_model`` never short-circuits this call: the
-    # router's pick is the verdict, and the ask only decides how the rationale
-    # words it. Fail-open still preserves the ask — a router outage returns an
-    # allow with no model, the hook leaves ``tool_input`` untouched, and the
-    # spawn runs on exactly the model it named.
     raised: str | None = None
     client: Any = backends.any()  # type: ignore[explicit-any]
     source: str | None = None
