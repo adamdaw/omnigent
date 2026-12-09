@@ -2805,3 +2805,133 @@ async def test_native_dispatch_report_uses_applied_alias_and_preserves_prior_mod
         "applied": False,
         "model": LLM_PICKED_MODEL,
     }
+
+
+async def test_route_subagent_hook_malformed_models_single_fetch_and_no_transient_pin(
+    client: httpx.AsyncClient,
+) -> None:
+    """Malformed ``models: {}`` fails open, fetches run once, and empty workers aren't cached."""
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.smart_routing import invalidate_runner_catalog
+
+    agent = await create_test_agent(client, name="hook-polish-regressions")
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "subagent_routing_override": "on"},
+    )
+    assert created.status_code == 201, created.text
+    session_id = str(created.json()["id"])
+
+    # 1. Malformed ``models: {}`` with ``verified: true`` fails open as unverified.
+    invalidate_runner_catalog(session_id)
+
+    class _MalformedRunner:
+        async def get(self, path: str, *, timeout: float) -> httpx.Response:
+            del timeout
+            return httpx.Response(
+                200,
+                json={"workers": {"self": {"verified": True, "models": {}}}},
+                request=httpx.Request("GET", f"http://runner{path}"),
+            )
+
+    async def _get_malformed(*_args: Any, **_kwargs: Any) -> Any:
+        return _MalformedRunner()
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=None)),
+        patch.object(sessions_facade, "_get_runner_client", _get_malformed),
+    ):
+        malformed_resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "codex-native",
+                "requested_model": "gpt-6-astra",
+            },
+        )
+    assert malformed_resp.status_code == 200, malformed_resp.text
+    assert malformed_resp.json()["action"] == "allow"
+
+    # 2. Failed runner fetch is attempted only ONCE per hook request (never 3x sequentially).
+    invalidate_runner_catalog(session_id)
+    attempts = 0
+
+    class _FailingRunner:
+        async def get(self, path: str, *, timeout: float) -> httpx.Response:
+            nonlocal attempts
+            del timeout
+            attempts += 1
+            return httpx.Response(503, request=httpx.Request("GET", f"http://runner{path}"))
+
+    async def _get_failing(*_args: Any, **_kwargs: Any) -> Any:
+        return _FailingRunner()
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=None)),
+        patch.object(sessions_facade, "_get_runner_client", _get_failing),
+    ):
+        failed_resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "codex-native",
+                "requested_model": "gpt-6-astra",
+            },
+        )
+    assert failed_resp.status_code == 200, failed_resp.text
+    assert failed_resp.json()["action"] == "allow"
+    assert attempts == 1
+
+    # 3. Transient ``workers: {}`` with ``pi_local_providers`` is NOT pinned in cache.
+    invalidate_runner_catalog(session_id)
+    calls = 0
+
+    class _BootingThenReadyRunner:
+        async def get(self, path: str, *, timeout: float) -> httpx.Response:
+            nonlocal calls
+            del timeout
+            calls += 1
+            if calls == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "workers": {},
+                        "pi_local_providers": {"runner-vllm": ["qwen38-flash-next"]},
+                    },
+                    request=httpx.Request("GET", f"http://runner{path}"),
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "workers": {"self": {"verified": True, "models": [{"id": ROUTED_MODEL}]}},
+                    "pi_local_providers": {"runner-vllm": ["qwen38-flash-next"]},
+                },
+                request=httpx.Request("GET", f"http://runner{path}"),
+            )
+
+    async def _get_booting(*_args: Any, **_kwargs: Any) -> Any:
+        return _BootingThenReadyRunner()
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=None)),
+        patch.object(sessions_facade, "_get_runner_client", _get_booting),
+    ):
+        first = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "pi",
+                "requested_model": "runner-vllm/qwen38-flash-next",
+            },
+        )
+        second = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "pi",
+                "requested_model": "databricks-claude-nonexistent",
+            },
+        )
+    assert first.json()["action"] == "allow"
+    assert second.json()["action"] == "deny"
+    assert calls == 2

@@ -405,9 +405,10 @@ async def _fetch_runner_catalog_snapshot(
             lambda _task, sid=session_id: _runner_catalog_inflight.pop(sid, None)
         )
     snapshot = await asyncio.shield(inflight)
-    if snapshot is not None and (
-        snapshot.models or any(snapshot.verified.values()) or snapshot.pi_local_providers
-    ):
+    # Do not cache a transient ``workers: {}`` snapshot solely because
+    # ``pi_local_providers`` is present: a booting runner whose worker catalog
+    # is not ready yet must stay re-fetchable rather than pin empty workers.
+    if snapshot is not None and (snapshot.models or any(snapshot.verified.values())):
         _runner_catalog_cache[session_id] = (time.monotonic() + RUNNER_CATALOG_TTL_S, snapshot)
     return snapshot
 
@@ -492,13 +493,16 @@ async def _load_runner_catalog(
     for worker_name, row in workers.items():
         if not isinstance(row, dict):
             continue
+        models_raw = row.get("models", [])
+        if not isinstance(models_raw, list):
+            # Malformed non-list ``models`` must fail open as unverified rather
+            # than look like an authoritative verified-empty allowlist.
+            verified[worker_name] = False
+            continue
         # Missing or non-boolean ``verified`` metadata is treated as unverified
         # (``False``) so an older/incomplete payload never becomes an
         # authoritative deny allowlist.
         verified[worker_name] = row.get("verified") is True
-        models_raw = row.get("models", [])
-        if not isinstance(models_raw, list):
-            continue
         cost_order = {
             ModelCostTier.ECONOMY.value: 0,
             ModelCostTier.STANDARD.value: 1,
@@ -589,6 +593,46 @@ async def fetch_runner_pi_local_providers(
     if snapshot is None or not snapshot.pi_local_providers:
         return None
     return {provider: list(models) for provider, models in snapshot.pi_local_providers.items()}
+
+
+_DEFAULT_FETCH_RUNNER_MODELS_WITH_ORDERING = fetch_runner_models_with_ordering
+
+
+async def fetch_runner_catalog_for_routing(
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+) -> (
+    tuple[
+        dict[str, list[str]],
+        dict[str, bool],
+        dict[str, bool] | None,
+        dict[str, list[str]] | None,
+    ]
+    | None
+):
+    """Fetch catalog, ordering, verified flags, and Pi local providers in one hop.
+
+    Derives all four views from a single :func:`_fetch_runner_catalog_snapshot`
+    call so a failed runner fetch is never retried multiple times per hook
+    request.
+    """
+    snapshot = await _fetch_runner_catalog_snapshot(session_id, runner_client)
+    if snapshot is None:
+        return None
+    catalog = {
+        worker: [model.id for model in models] for worker, models in snapshot.models.items()
+    }
+    ordering = {
+        worker: all(model.cost_tier for model in models)
+        for worker, models in snapshot.models.items()
+    }
+    verified = dict(snapshot.verified) if snapshot.verified else None
+    pi_local_providers = (
+        {provider: list(models) for provider, models in snapshot.pi_local_providers.items()}
+        if snapshot.pi_local_providers
+        else None
+    )
+    return (catalog, ordering, verified, pi_local_providers)
 
 
 def _flatten_models(available_models: dict[str, list[str]]) -> list[str]:

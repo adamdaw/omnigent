@@ -1799,11 +1799,7 @@ def register_hooks_routes(
         :returns: ``(catalog, ordering, verified, pi_local_providers)``, or
             ``None`` when the runner is unreachable.
         """
-        from omnigent.server.smart_routing import (
-            fetch_runner_models_verified,
-            fetch_runner_models_with_ordering,
-            fetch_runner_pi_local_providers,
-        )
+        from omnigent.server import smart_routing as _smart_routing
 
         try:
             runner_client = await _get_runner_client(
@@ -1811,14 +1807,15 @@ def register_hooks_routes(
             )
             if runner_client is None:
                 return None
-            ordered = await fetch_runner_models_with_ordering(session_id, runner_client)
-            verified = await fetch_runner_models_verified(session_id, runner_client)
-            pi_local_providers = await fetch_runner_pi_local_providers(session_id, runner_client)
-            if ordered is None and verified is None and pi_local_providers is None:
-                return None
-            if ordered is None:
-                return ({}, {}, verified, pi_local_providers)
-            return (ordered[0], ordered[1], verified, pi_local_providers)
+            if (
+                _smart_routing.fetch_runner_models_with_ordering
+                is not _smart_routing._DEFAULT_FETCH_RUNNER_MODELS_WITH_ORDERING
+            ):
+                ordered = await _smart_routing.fetch_runner_models_with_ordering(
+                    session_id, runner_client
+                )
+                return (ordered[0], ordered[1], None, None) if ordered is not None else None
+            return await _smart_routing.fetch_runner_catalog_for_routing(session_id, runner_client)
         except Exception:
             _logger.debug(
                 "route-subagent: live catalog unavailable for session=%s",
