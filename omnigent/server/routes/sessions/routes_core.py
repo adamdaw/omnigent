@@ -1990,6 +1990,20 @@ def register_core_routes(
         )
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
+        from omnigent.runner.subagent_routing import (
+            EXPLICIT_MODEL_LABEL_KEY,
+            has_explicit_model_label,
+        )
+
+        # Trust boundary: only keep the explicit-model marker when paired with
+        # a caller-supplied ``model_override`` and the exact ``"1"`` sentinel.
+        if EXPLICIT_MODEL_LABEL_KEY in parsed_metadata.labels and not (
+            parsed_metadata.model_override is not None
+            and has_explicit_model_label(parsed_metadata.labels)
+        ):
+            sanitized_labels = dict(parsed_metadata.labels)
+            sanitized_labels.pop(EXPLICIT_MODEL_LABEL_KEY, None)
+            parsed_metadata = parsed_metadata.model_copy(update={"labels": sanitized_labels})
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)

@@ -493,3 +493,232 @@ def test_session_create_body_tags_explicit_model() -> None:
     assert with_model["model_override"] == "gpt-6-astra"
     assert with_model["labels"][EXPLICIT_MODEL_LABEL_KEY] == "1"
     assert "labels" not in without_model
+
+
+@pytest.mark.asyncio
+async def test_pi_local_models_json_rejects_empty_declared_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider declared in models.json with ``models: []`` fails clearly."""
+    (tmp_path / "models.json").write_text(
+        json.dumps({"providers": {"local-empty": {"models": []}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+
+    created: list[dict[str, Any]] = []
+    async with _server(created, {"queued": True}, child_title="pi:worker") as client:
+        raw = await _dispatch_raw(client, agent="pi", harness="pi", model="local-empty/any-model")
+
+    assert created == []
+    assert "not configured under pi provider 'local-empty'" in raw
+    assert "declares no models" in raw
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_agent_id_rejects_unavailable_verified_model() -> None:
+    """``sys_session_create(agent_id=..., model=...)`` fails before POST on verified miss."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    posts: list[dict[str, Any]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents/ag_claude":
+            return httpx.Response(
+                200,
+                json={"id": "ag_claude", "name": "claude_code", "harness": "claude-native"},
+            )
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            posts.append(json.loads(request.content))
+            return httpx.Response(201, json={"id": "conv_child", "agent_id": "ag_claude"})
+        return httpx.Response(404)
+
+    verified = ModelListing(
+        source="databricks",
+        verified=True,
+        models=(ModelEntry(id="databricks-claude-sonnet-4-6", family="claude"),),
+        note=None,
+    )
+    with patch("omnigent.models.model_catalog.list_models_for_worker", return_value=verified):
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(_handler), base_url="http://server"
+        ) as client:
+            raw = await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {"agent_id": "ag_claude", "model": "databricks-claude-nonexistent"}
+                ),
+                server_client=client,
+                conversation_id=PARENT_ID,
+            )
+
+    assert posts == []
+    parsed = json.loads(raw)
+    assert "not available" in parsed["error"]
+    assert "databricks-claude-nonexistent" in parsed["error"]
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_agent_id_rejects_pi_local_typo_before_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    (tmp_path / "models.json").write_text(
+        json.dumps({"providers": {"local-vllm": {"models": [{"id": "qwen38-flash-next"}]}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+
+    posts: list[dict[str, Any]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/agents/ag_pi":
+            return httpx.Response(200, json={"id": "ag_pi", "name": "pi_worker", "harness": "pi"})
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            posts.append(json.loads(request.content))
+            return httpx.Response(201, json={"id": "conv_child", "agent_id": "ag_pi"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        raw = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"agent_id": "ag_pi", "model": "local-vllm/qwen-typo"}),
+            server_client=client,
+            conversation_id=PARENT_ID,
+        )
+
+    assert posts == []
+    parsed = json.loads(raw)
+    assert "not configured under pi provider 'local-vllm'" in parsed["error"]
+
+
+@pytest.mark.asyncio
+async def test_sys_session_create_config_path_rejects_pi_typo_and_verified_miss_before_post(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    (tmp_path / "models.json").write_text(
+        json.dumps({"providers": {"local-vllm": {"models": [{"id": "qwen38-flash-next"}]}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    (tmp_path / "pi_worker.yaml").write_text(
+        "name: pi_worker\nprompt: help\nexecutor:\n  harness: pi\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "claude_worker.yaml").write_text(
+        "name: claude_worker\nprompt: help\nexecutor:\n  harness: claude-native\n",
+        encoding="utf-8",
+    )
+
+    posts: list[httpx.Request] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/v1/info":
+            return httpx.Response(200, json={"session_bundle_model_override": True})
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            posts.append(request)
+            return httpx.Response(201, json={"session_id": "conv_child", "agent_id": "ag_new"})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        pi_raw = await execute_tool(
+            tool_name="sys_session_create",
+            arguments=json.dumps({"config_path": "pi_worker.yaml", "model": "local-vllm/typo"}),
+            server_client=client,
+            conversation_id=PARENT_ID,
+            runner_workspace=tmp_path,
+        )
+        verified = ModelListing(
+            source="databricks",
+            verified=True,
+            models=(ModelEntry(id="databricks-claude-sonnet-4-6", family="claude"),),
+            note=None,
+        )
+        with patch("omnigent.models.model_catalog.list_models_for_worker", return_value=verified):
+            claude_raw = await execute_tool(
+                tool_name="sys_session_create",
+                arguments=json.dumps(
+                    {
+                        "config_path": "claude_worker.yaml",
+                        "model": "databricks-claude-nonexistent",
+                    }
+                ),
+                server_client=client,
+                conversation_id=PARENT_ID,
+                runner_workspace=tmp_path,
+            )
+
+    assert posts == []
+    assert "not configured under pi provider 'local-vllm'" in json.loads(pi_raw)["error"]
+    assert "not available" in json.loads(claude_raw)["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "expected_fragment"),
+    [
+        ("claude-opus-4-8", "applies only when a sub-agent session is first created"),
+        ("--evil-flag", "invalid 'model'"),
+    ],
+    ids=["valid-model-on-continuation", "invalid-model-on-continuation"],
+)
+async def test_continuation_with_explicit_model_fails_clearly(
+    model: str, expected_fragment: str
+) -> None:
+    """Continuing an existing named child with explicit ``args.model`` never posts."""
+    posts: list[dict[str, Any]] = []
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == f"/v1/sessions/{PARENT_ID}":
+            return httpx.Response(200, json={"id": PARENT_ID, "agent_id": "agent_1"})
+        if request.method == "GET" and "child_sessions" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": CHILD_ID,
+                            "title": "claude_code:worker",
+                            "parent_session_id": PARENT_ID,
+                            "labels": {},
+                            "busy": False,
+                        }
+                    ],
+                    "has_more": False,
+                },
+            )
+        if request.method == "POST":
+            posts.append(json.loads(request.content))
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler), base_url="http://server"
+    ) as client:
+        raw = await _dispatch_raw(
+            client, agent="claude_code", harness="claude-sdk", title="worker", model=model
+        )
+
+    assert posts == []
+    assert expected_fragment in raw
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"model_routing": {"picked_model": "glm-5-2", "applied": "false", "model": "gpt-5-5"}},
+        {"model_routing": {"picked_model": "glm-5-2", "model": "glm-5-2"}},
+        {"model_routing": {"picked_model": "glm-5-2", "applied": None, "model": "glm-5-2"}},
+    ],
+)
+def test_routed_model_report_requires_strict_bool_applied(payload: dict[str, Any]) -> None:
+    """Non-boolean or missing ``applied`` is rejected instead of collapsing to ``routed=True``."""
+    resp = httpx.Response(202, json=payload)
+    assert tool_dispatch._routed_model_report(resp, None) is None

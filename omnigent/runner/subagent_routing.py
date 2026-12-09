@@ -104,10 +104,21 @@ ROUTING_DECISION_LABEL_KEY = "omnigent.routing.decision_id"
 ROUTING_PICKED_MODEL_LABEL_KEY = "omnigent.routing.picked_model"
 ROUTING_APPLIED_LABEL_KEY = "omnigent.routing.applied"
 
-#: Conversation label set when the dispatching caller named the child's model
-#: (``sys_session_send`` ``args.model``). Smart Routing leaves such a model
-#: alone; an inherited parent model carries no label and is still routable.
+#: Conversation label set at session creation when the dispatching caller named
+#: the session's model explicitly (``sys_session_send`` ``args.model``,
+#: ``sys_session_create`` ``model``, or an explicit ``POST /v1/sessions``
+#: ``model_override`` with this marker). Trust boundary: only the exact value
+#: ``"1"`` paired with a caller-supplied ``model_override`` at create time is
+#: honored; the server strips orphaned or non-``"1"`` values at creation and
+#: rejects client writes via ``PATCH /v1/sessions/{id}``. Smart Routing leaves
+#: such a model alone; an inherited parent model carries no label and is still
+#: routable.
 EXPLICIT_MODEL_LABEL_KEY = "omnigent.dispatch.explicit_model"
+
+
+def has_explicit_model_label(labels: Mapping[str, str] | None) -> bool:
+    """Return ``True`` only when ``EXPLICIT_MODEL_LABEL_KEY`` is strictly ``"1"``."""
+    return bool(labels) and labels.get(EXPLICIT_MODEL_LABEL_KEY) == "1"
 
 #: Conversation label fingerprinting the prompt a create-time route scored.
 #: A native Smart Routing create routes the prompt the user typed on the
@@ -701,6 +712,7 @@ async def resolve_subagent_route(
     available_models: dict[str, list[str]] | None = None,
     catalog: Mapping[str, list[str]] | None = None,
     catalog_ordering: Mapping[str, bool] | None = None,
+    catalog_verified: Mapping[str, bool] | None = None,
     cross_harness: bool = False,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
@@ -743,6 +755,7 @@ async def resolve_subagent_route(
         catalog,
         cross_harness,
         catalog_ordering=catalog_ordering,
+        catalog_verified=catalog_verified,
         gateway_backed=gateway_backed,
         allow_static_fallback=allow_static_fallback,
     )
@@ -754,10 +767,66 @@ async def resolve_subagent_route(
     return decision
 
 
+def _explicit_harness_candidates(
+    harness: str,
+    *,
+    is_own_harness: bool,
+    available_models: dict[str, list[str]] | None,
+    catalog: Mapping[str, list[str]] | None,
+    catalog_verified: Mapping[str, bool] | None,
+    candidates: Mapping[str, list[str]],
+    gateway_backed: bool,
+) -> tuple[list[str], bool]:
+    """Resolve ``(models, verified)`` for explicit-model checks on *harness*.
+
+    Distinguishes three states so static/unverified fallbacks never falsely
+    reject valid subscription-CLI models while verified-empty catalogs still
+    fail clearly instead of falling back to static tables:
+    - Verified catalog row (``verified=True``, including empty ``[]``)
+    - Unverified live row or static fallback (``verified=False``)
+    - No catalog at all (``models=[]``, ``verified=False``)
+    """
+    from omnigent.server.smart_routing import apply_servable_alias, catalog_worker_for_harness_any
+
+    if available_models is not None:
+        return list(available_models.get(harness, [])), harness in available_models
+
+    def _prepare_live_row(raw_models: list[str]) -> list[str]:
+        family = harness_family(harness)
+        filtered = [m for m in raw_models if model_in_family(family, m)]
+        if gateway_backed and filtered:
+            filtered = list(dict.fromkeys(apply_servable_alias(m) for m in filtered))
+            filtered = _with_unadvertised_arms(filtered, family)
+        return filtered
+
+    if catalog_verified is not None:
+        v_worker = catalog_worker_for_harness_any(
+            catalog_verified.keys(), harness, allow_self=is_own_harness
+        )
+        if v_worker is not None:
+            if catalog_verified[v_worker]:
+                raw = list(catalog.get(v_worker, [])) if catalog else []
+                return _prepare_live_row(raw), True
+            return list(candidates.get(harness, [])), False
+        return list(candidates.get(harness, [])), False
+
+    if catalog is not None:
+        c_worker = catalog_worker_for_harness_any(
+            catalog.keys(), harness, allow_self=is_own_harness
+        )
+        if c_worker is not None:
+            return _prepare_live_row(list(catalog[c_worker])), True
+
+    return list(candidates.get(harness, [])), False
+
+
 def _resolve_explicit_requested_model(
     req: SubagentRouteRequest,
     candidates: Mapping[str, list[str]],
     *,
+    available_models: dict[str, list[str]] | None = None,
+    catalog: Mapping[str, list[str]] | None = None,
+    catalog_verified: Mapping[str, bool] | None = None,
     cross_harness: bool,
     gateway_backed: bool,
 ) -> SubagentRouteDecision:
@@ -767,16 +836,28 @@ def _resolve_explicit_requested_model(
     - Invalid syntax or an incompatible harness family is denied clearly
       (except an auto-harness ``cross_harness`` request whose model is offered
       on the counterpart harness, which redirects there explicitly).
-    - When candidates are known for the harness, an offered model is honored
-      directly (rewriting only when a gateway servable alias requires a
-      different wire spelling); an unoffered model is denied clearly instead
-      of silently substituted.
-    - When no candidates could be enumerated for the harness, a syntactically
-      valid, family-compatible request is allowed unchanged.
+    - Local ``pi`` ``provider/model`` ids configured in ``models.json`` are
+      checked first: declared local models are allowed even under cloud-only
+      catalogs, while typos or empty declared providers are denied even when
+      candidates are empty.
+    - When a **verified** catalog is available for the harness, an offered
+      model is honored directly (rewriting only when a gateway servable alias
+      requires a different wire spelling, preserving variant suffixes like
+      ``[1m]``); an unoffered model — including under a verified-empty catalog
+      — is denied clearly instead of silently substituted.
+    - When only static/unverified candidates or no catalog exist for the
+      harness, a syntactically valid, family-compatible request is honored
+      without false rejection.
     """
     assert req.requested_model is not None
     requested = req.requested_model
-    from omnigent.models.model_override import model_family_mismatch, validate_model_override
+    from omnigent.models.model_override import (
+        check_pi_local_models_json,
+        is_pi_harness,
+        model_family_mismatch,
+        split_model_variant,
+        validate_model_override,
+    )
     from omnigent.server.smart_routing import _bare_id, apply_servable_alias
 
     try:
@@ -787,22 +868,52 @@ def _resolve_explicit_requested_model(
             rationale=f"Requested model {requested!r} is invalid: {exc}",
         )
 
+    if is_pi_harness(req.harness):
+        matched_local, local_error = check_pi_local_models_json(validated)
+        if matched_local:
+            if local_error is not None:
+                return SubagentRouteDecision(
+                    action="deny",
+                    rationale=f"Requested model {requested!r} is not available: {local_error}",
+                )
+            return SubagentRouteDecision(
+                action="allow",
+                model=validated,
+                rationale=f"Explicitly requested local pi model {requested} honored.",
+            )
+
+    base_req, variant_suffix = split_model_variant(validated)
     requested_bare = _bare_id(validated)
     mismatch = model_family_mismatch(req.harness, validated)
     if mismatch is not None:
         if cross_harness:
-            for candidate_harness, models in candidates.items():
+            for candidate_harness in candidates:
                 if candidate_harness == req.harness:
                     continue
-                matched = next((m for m in models if _bare_id(m) == requested_bare), None)
+                counterpart_models, _ = _explicit_harness_candidates(
+                    candidate_harness,
+                    is_own_harness=False,
+                    available_models=available_models,
+                    catalog=catalog,
+                    catalog_verified=catalog_verified,
+                    candidates=candidates,
+                    gateway_backed=gateway_backed,
+                )
+                matched = next(
+                    (m for m in counterpart_models if _bare_id(m) == requested_bare), None
+                )
                 if matched is not None:
+                    matched_base, _ = split_model_variant(matched)
+                    redirect_model = (
+                        f"{matched_base}{variant_suffix}" if variant_suffix else matched
+                    )
                     return SubagentRouteDecision(
                         action="redirect",
-                        model=matched,
+                        model=redirect_model,
                         harness=candidate_harness,
                         rationale=(
                             f"Explicitly requested model {requested} honored via "
-                            f"{candidate_harness}/{matched}."
+                            f"{candidate_harness}/{redirect_model}."
                         ),
                     )
         return SubagentRouteDecision(
@@ -813,10 +924,40 @@ def _resolve_explicit_requested_model(
             ),
         )
 
-    own_candidates = candidates.get(req.harness, [])
-    if own_candidates:
-        matched = next((m for m in own_candidates if _bare_id(m) == requested_bare), None)
-        if matched is None:
+    own_candidates, own_verified = _explicit_harness_candidates(
+        req.harness,
+        is_own_harness=True,
+        available_models=available_models,
+        catalog=catalog,
+        catalog_verified=catalog_verified,
+        candidates=candidates,
+        gateway_backed=gateway_backed,
+    )
+    aliased_base = apply_servable_alias(base_req) if gateway_backed else base_req
+    matched = next((m for m in own_candidates if _bare_id(m) == requested_bare), None)
+    if matched is not None:
+        matched_base, _ = split_model_variant(matched)
+        # Preserve variant suffixes like ``[1m]`` verbatim; only rewrite when
+        # gateway aliasing requires a distinct servable wire base id (e.g.
+        # ``databricks-glm-5-2[1m]`` -> ``system.ai.glm-5-2[1m]``).
+        if gateway_backed and aliased_base == matched_base and aliased_base != base_req:
+            rewritten = f"{aliased_base}{variant_suffix}" if variant_suffix else aliased_base
+            return SubagentRouteDecision(
+                action="rewrite",
+                model=rewritten,
+                rationale=(
+                    f"Explicitly requested model {requested} honored (servable as {rewritten})."
+                ),
+            )
+        kept = validated if variant_suffix else matched
+        return SubagentRouteDecision(
+            action="allow",
+            model=kept,
+            rationale=f"Explicitly requested model {requested} honored.",
+        )
+
+    if own_verified:
+        if own_candidates:
             sample = ", ".join(own_candidates[:8])
             suffix = f" (+{len(own_candidates) - 8} more)" if len(own_candidates) > 8 else ""
             return SubagentRouteDecision(
@@ -826,32 +967,33 @@ def _resolve_explicit_requested_model(
                     f"{req.harness!r}. Available models: {sample}{suffix}."
                 ),
             )
-        # Preserve variant suffixes like ``[1m]`` verbatim on allow; only
-        # rewrite when gateway aliasing requires a distinct servable wire id
-        # (e.g. ``databricks-glm-5-2`` -> ``system.ai.glm-5-2``).
-        if gateway_backed and apply_servable_alias(validated) == matched and matched != validated:
-            return SubagentRouteDecision(
-                action="rewrite",
-                model=matched,
-                rationale=(
-                    f"Explicitly requested model {requested} honored (servable as {matched})."
-                ),
-            )
-        # Preserve an exact or variant-suffixed request unchanged.
-        kept = validated if "[" in validated else matched
         return SubagentRouteDecision(
-            action="allow",
-            model=kept,
-            rationale=f"Explicitly requested model {requested} honored.",
+            action="deny",
+            rationale=(
+                f"Requested model {requested!r} is not available for harness "
+                f"{req.harness!r}: verified model catalog lists no available models."
+            ),
         )
 
+    if gateway_backed and aliased_base != base_req:
+        rewritten = f"{aliased_base}{variant_suffix}" if variant_suffix else aliased_base
+        return SubagentRouteDecision(
+            action="rewrite",
+            model=rewritten,
+            rationale=(
+                f"Explicitly requested model {requested} honored (servable as {rewritten})."
+            ),
+        )
+
+    reason_note = (
+        "(catalog is unverified; allowing explicit choice)."
+        if own_candidates
+        else "(no live model catalog available to verify)."
+    )
     return SubagentRouteDecision(
         action="allow",
         model=validated,
-        rationale=(
-            f"Explicitly requested model {requested} honored "
-            "(no live model catalog available to verify)."
-        ),
+        rationale=f"Explicitly requested model {requested} honored {reason_note}",
     )
 
 
@@ -864,6 +1006,7 @@ async def _decide(
     cross_harness: bool,
     *,
     catalog_ordering: Mapping[str, bool] | None = None,
+    catalog_verified: Mapping[str, bool] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
 ) -> SubagentRouteDecision:
@@ -892,6 +1035,9 @@ async def _decide(
         return _resolve_explicit_requested_model(
             req,
             candidates,
+            available_models=available_models,
+            catalog=catalog,
+            catalog_verified=catalog_verified,
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
         )

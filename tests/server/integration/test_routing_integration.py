@@ -2469,3 +2469,162 @@ async def test_create_keeps_an_explicit_model_on_auto_harness_paths(
     assert named.model_override == LLM_PICKED_MODEL
     assert named.harness_override != "auto"
     assert AUTO_HARNESS_LABEL_KEY not in named.labels
+
+
+async def test_explicit_model_label_zero_spoofed_and_patch_handling(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Only exact ``"1"`` paired with ``model_override`` at create counts; PATCH is rejected."""
+    agent = await create_test_agent(
+        client,
+        name="explicit-label-trust-boundary",
+        executor={"type": "omnigent", "config": {"harness": "claude-sdk"}},
+    )
+    parent = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "cost_control_mode_override": "on",
+            "harness_override": "auto",
+        },
+    )
+    assert parent.status_code == 201, parent.text
+    parent_id = str(parent.json()["id"])
+    conv_store = SqlAlchemyConversationStore(db_uri)
+
+    # EXPLICIT_MODEL_LABEL_KEY="0" must NOT be treated as truthy and is stripped.
+    zero_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "model_override": LLM_PICKED_MODEL,
+            "labels": {EXPLICIT_MODEL_LABEL_KEY: "0"},
+        },
+    )
+    assert zero_resp.status_code == 201, zero_resp.text
+    zero_conv = conv_store.get_conversation(str(zero_resp.json()["id"]))
+    assert zero_conv is not None
+    assert zero_conv.harness_override == "auto"
+    assert zero_conv.model_override is None
+    assert EXPLICIT_MODEL_LABEL_KEY not in zero_conv.labels
+
+    # Orphaned EXPLICIT_MODEL_LABEL_KEY="1" without model_override is stripped before persistence.
+    spoof_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent_id,
+            "labels": {EXPLICIT_MODEL_LABEL_KEY: "1"},
+        },
+    )
+    assert spoof_resp.status_code == 201, spoof_resp.text
+    spoof_conv = conv_store.get_conversation(str(spoof_resp.json()["id"]))
+    assert spoof_conv is not None
+    assert spoof_conv.harness_override == "auto"
+    assert EXPLICIT_MODEL_LABEL_KEY not in spoof_conv.labels
+
+    # Clients cannot retroactively set EXPLICIT_MODEL_LABEL_KEY via PATCH.
+    patch_resp = await client.patch(
+        f"/v1/sessions/{spoof_conv.id}",
+        json={"labels": {EXPLICIT_MODEL_LABEL_KEY: "1"}},
+    )
+    assert patch_resp.status_code == 400, patch_resp.text
+    assert EXPLICIT_MODEL_LABEL_KEY in patch_resp.text
+
+
+async def test_route_subagent_hook_distinguishes_verified_empty_vs_unverified_runner_catalog(
+    client: httpx.AsyncClient,
+) -> None:
+    """``/hooks/route-subagent`` honors runner ``verified`` provenance."""
+    from omnigent.server.routes import sessions as sessions_facade
+    from omnigent.server.smart_routing import invalidate_runner_catalog
+
+    agent = await create_test_agent(client, name="hook-verified-provenance")
+    created = await client.post(
+        "/v1/sessions",
+        json={"agent_id": agent["id"], "subagent_routing_override": "on"},
+    )
+    assert created.status_code == 201, created.text
+    session_id = str(created.json()["id"])
+
+    def _runner_for(payload: dict[str, Any]) -> Any:
+        class _FakeRunner:
+            async def get(self, path: str, *, timeout: float) -> httpx.Response:
+                del timeout
+                assert path == f"/v1/sessions/{session_id}/models"
+                return httpx.Response(
+                    200, json=payload, request=httpx.Request("GET", f"http://runner{path}")
+                )
+
+        return _FakeRunner()
+
+    # Verified-empty catalog must DENY explicit requests clearly.
+    invalidate_runner_catalog(session_id)
+
+    async def _verified_empty_runner(*_args: Any, **_kwargs: Any) -> Any:
+        return _runner_for({"workers": {"self": {"verified": True, "models": []}}})
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=None)),
+        patch.object(sessions_facade, "_get_runner_client", _verified_empty_runner),
+    ):
+        denied_resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "codex-native",
+                "requested_model": "gpt-6-astra",
+            },
+        )
+    assert denied_resp.status_code == 200, denied_resp.text
+    denied_body = denied_resp.json()
+    assert denied_body["action"] == "deny"
+    assert "verified model catalog lists no available models" in denied_body["rationale"]
+
+    # Unverified catalog must ALLOW valid subscription-CLI models without false denial.
+    invalidate_runner_catalog(session_id)
+
+    async def _unverified_runner(*_args: Any, **_kwargs: Any) -> Any:
+        return _runner_for(
+            {"workers": {"self": {"verified": False, "models": [{"id": GPT_MODEL}]}}}
+        )
+
+    with (
+        patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=None)),
+        patch.object(sessions_facade, "_get_runner_client", _unverified_runner),
+    ):
+        allowed_resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-subagent",
+            json={
+                **SPAWN_PAYLOAD,
+                "harness": "codex-native",
+                "requested_model": "gpt-6-astra",
+            },
+        )
+    assert allowed_resp.status_code == 200, allowed_resp.text
+    allowed_body = allowed_resp.json()
+    assert allowed_body["action"] == "allow"
+    assert allowed_body["model"] == "gpt-6-astra"
+
+
+async def test_routing_report_preserves_applied_spelling_and_unapplied_prior_model() -> None:
+    """``_routing_report`` keeps concrete applied spelling and pre-decision prior model."""
+    from omnigent.server.routes._sessions.orchestration import _routing_report
+
+    assert _routing_report(
+        "databricks-claude-sonnet-4-6",
+        True,
+        "databricks-claude-opus-4-8",
+        applied_model="sonnet",
+    ) == {
+        "picked_model": "databricks-claude-sonnet-4-6",
+        "applied": True,
+        "model": "sonnet",
+    }
+    assert _routing_report("databricks-glm-5-2", False, "system.ai.glm-5-2") == {
+        "picked_model": "databricks-glm-5-2",
+        "applied": False,
+        "model": "system.ai.glm-5-2",
+    }

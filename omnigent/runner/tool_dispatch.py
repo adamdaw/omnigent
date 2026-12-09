@@ -61,9 +61,12 @@ from omnigent.harness_aliases import (
 from omnigent.inner.async_utils import run_sync_cleanup
 from omnigent.inner.executor import ToolCallStatus, classify_tool_result
 from omnigent.models.model_override import (
+    check_pi_local_models_json,
     harness_supports_model_override,
+    is_pi_harness,
     model_family_mismatch,
     normalize_model_for_provider,
+    pi_models_json_path,
     validate_model_override,
 )
 from omnigent.native.native_coding_agents import public_agent_name
@@ -2009,12 +2012,16 @@ def _routed_model_report(
     except ValueError:
         return None
     decision = _string_object_dict(body.get("model_routing")) if body is not None else None
-    if decision is None or not isinstance(decision.get("picked_model"), str):
+    if (
+        decision is None
+        or not isinstance(decision.get("picked_model"), str)
+        or not isinstance(decision.get("applied"), bool)
+    ):
         return None
     return {
         "requested_model": requested_model,
         "model": decision.get("model"),
-        "routed": decision.get("applied") is not False,
+        "routed": decision["applied"] is True,
         "picked_model": decision["picked_model"],
     }
 
@@ -2651,61 +2658,12 @@ def _normalize_subagent_model(
 
 def _pi_models_json_path() -> Path:
     """Return the path to Pi's local ``models.json`` configuration."""
-    env_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir).expanduser() / "models.json"
-    return Path.home() / ".pi" / "agent" / "models.json"
+    return pi_models_json_path()
 
 
 def _check_pi_local_models_json(model: str) -> tuple[bool, str | None]:
-    """Check a ``provider/model`` id against Pi's local ``models.json``.
-
-    :param model: Requested model id, e.g. ``"pollux/qwen38-flash-next"``.
-    :returns: ``(matched_local_provider, error_message)``.
-        - ``(True, None)``: *model* matches a declared model under a local
-          ``models.json`` provider and is valid (bypassing cloud catalog checks).
-        - ``(True, "...")``: *model* names a configured ``models.json`` provider
-          but not one of its declared model ids (likely a typo) — fail loud.
-        - ``(False, None)``: ``models.json`` is absent/unreadable or does not
-          declare this provider prefix; caller falls through to standard checks.
-    """
-    if "/" not in model:
-        return False, None
-    provider_name, model_id = model.split("/", 1)
-    if not provider_name or not model_id:
-        return False, None
-    models_path = _pi_models_json_path()
-    try:
-        raw = json.loads(models_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False, None
-    if not isinstance(raw, dict):
-        return False, None
-    providers = raw.get("providers")
-    if not isinstance(providers, dict) or provider_name not in providers:
-        return False, None
-    provider_cfg = providers.get(provider_name)
-    if not isinstance(provider_cfg, dict):
-        return False, None
-    raw_models = provider_cfg.get("models")
-    if not isinstance(raw_models, list):
-        return False, None
-    declared_ids = [
-        entry["id"]
-        for entry in raw_models
-        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
-    ]
-    if not declared_ids:
-        return False, None
-    if model_id in declared_ids:
-        return True, None
-    sample = ", ".join(declared_ids[:8])
-    more = f" (+{len(declared_ids) - 8} more)" if len(declared_ids) > 8 else ""
-    return (
-        True,
-        f"model {model!r} is not configured under pi provider {provider_name!r} "
-        f"in {models_path}. Configured models: {sample}{more}.",
-    )
+    """Check a ``provider/model`` id against Pi's local ``models.json``."""
+    return check_pi_local_models_json(model)
 
 
 async def _validate_subagent_model_availability(
@@ -2715,6 +2673,7 @@ async def _validate_subagent_model_availability(
     sub_agent_name: str,
     agent_spec: AgentSpec | None,
     harness: str | None,
+    worker_spec: object | None = None,
 ) -> str | None:
     """Validate that an explicit dispatch model is available on the worker.
 
@@ -2725,18 +2684,19 @@ async def _validate_subagent_model_availability(
     Local/custom ``pi`` ``provider/model`` ids declared in
     ``~/.pi/agent/models.json`` (or ``PI_CODING_AGENT_DIR/models.json``) are
     checked against that provider's declared models first: valid local models
-    pass without requiring cloud catalog membership, while typos under a
-    declared provider fail clearly before launch.
+    pass without requiring cloud catalog membership, while typos or empty
+    declared providers fail clearly before launch.
     """
     if harness is None:
         return None
-    canon = (canonicalize_harness(harness) or harness).lower().replace("_", "-")
-    if canon in {"pi", "pi-native", "native-pi"}:
+    if is_pi_harness(harness):
         matched_local, local_error = _check_pi_local_models_json(model)
         if matched_local:
             return local_error
 
-    sub_spec = _find_subagent_spec(sub_agent_name, agent_spec)
+    sub_spec = (
+        worker_spec if worker_spec is not None else _find_subagent_spec(sub_agent_name, agent_spec)
+    )
     if sub_spec is None:
         return None
 
@@ -4120,6 +4080,18 @@ async def _execute_session_create(
         reasoning_effort=args.get("reasoning_effort"),
         permission_mode=permission_mode,
     )
+    requested_create_model = body.get("model_override")
+    if isinstance(requested_create_model, str):
+        create_availability_error = await _validate_agent_id_create_model_availability(
+            str(agent_id),
+            requested_create_model,
+            server_client=server_client,
+            agent_spec=agent_spec,
+        )
+        if create_availability_error is not None:
+            return json.dumps(
+                {"error": f"sys_session_create 'model' rejected: {create_availability_error}"}
+            )
     if workflow_id is not None:
         body["workflow_id"] = workflow_id
     headers: dict[str, str] = {}
@@ -4425,6 +4397,78 @@ async def _bundle_model_override_unsupported(server_client: httpx.AsyncClient) -
     )
 
 
+def _load_bundle_spec(bundle_bytes: bytes) -> AgentSpec | None:
+    """Load an :class:`AgentSpec` from an uploaded config tarball, or ``None``."""
+    from omnigent.spec import load
+
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            return load(
+                bundle_bytes,
+                dest=Path(tmpdir) / "agent",
+                expand_env=False,
+                enforce_handler_allowlist=True,
+            )
+    except Exception:  # noqa: BLE001 — the server reports an invalid bundle itself.
+        return None
+
+
+async def _validate_agent_id_create_model_availability(
+    agent_id: str,
+    model: str,
+    *,
+    server_client: httpx.AsyncClient,
+    agent_spec: AgentSpec | None,
+) -> str | None:
+    """Best-effort pre-launch availability check for ``sys_session_create(agent_id=...)``.
+
+    Looks up the target agent's harness via ``GET /v1/agents/{agent_id}`` and
+    runs :func:`_validate_subagent_model_availability` before ``POST /v1/sessions``
+    so unavailable verified-catalog models and local ``pi`` typos fail cleanly
+    before a session row is created.
+    """
+    from types import SimpleNamespace
+
+    try:
+        resp = await server_client.get(f"/v1/agents/{agent_id}", timeout=10.0)
+    except Exception:  # noqa: BLE001 — fall through to server create on lookup failure
+        return None
+    if resp.status_code != 200:
+        return None
+    try:
+        data = _string_object_dict(resp.json())
+    except ValueError:
+        return None
+    if data is None:
+        return None
+    raw_harness = data.get("harness")
+    target_harness = (
+        raw_harness.strip() if isinstance(raw_harness, str) and raw_harness.strip() else None
+    )
+    if target_harness is None:
+        return None
+    raw_name = data.get("name")
+    target_name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else agent_id
+    worker_spec: object | None = None
+    if agent_spec is not None and getattr(agent_spec, "name", None) == target_name:
+        worker_spec = agent_spec
+    else:
+        worker_spec = _find_subagent_spec(target_name, agent_spec)
+    if worker_spec is None:
+        worker_spec = SimpleNamespace(
+            name=target_name,
+            executor=SimpleNamespace(config={"harness": target_harness}),
+        )
+    return await _validate_subagent_model_availability(
+        model,
+        model,
+        sub_agent_name=target_name,
+        agent_spec=agent_spec,
+        harness=target_harness,
+        worker_spec=worker_spec,
+    )
+
+
 def _config_path_effort_for_harness(bundle_bytes: bytes, effort: str) -> str:
     """
     Check a config_path ``reasoning_effort`` against the bundled child's harness.
@@ -4442,18 +4486,10 @@ def _config_path_effort_for_harness(bundle_bytes: bytes, effort: str) -> str:
     :raises ValueError: If the bundle's harness cannot use the effort.
     """
     from omnigent.models.model_catalog import spec_harness
-    from omnigent.spec import load
     from omnigent.util.reasoning_effort import efforts_for_harness
 
-    try:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            spec = load(
-                bundle_bytes,
-                dest=Path(tmpdir) / "agent",
-                expand_env=False,
-                enforce_handler_allowlist=True,
-            )
-    except Exception:  # noqa: BLE001 — the server reports an invalid bundle itself.
+    spec = _load_bundle_spec(bundle_bytes)
+    if spec is None:
         return effort
     harness = spec_harness(spec)
     if efforts_for_harness(harness) is None:
@@ -4525,6 +4561,25 @@ async def _upload_config_bundle(
         unsupported = await _bundle_model_override_unsupported(server_client)
         if unsupported is not None:
             return unsupported
+        raw_bundle_model = metadata.get("model_override")
+        if isinstance(raw_bundle_model, str):
+            bundled_spec = await asyncio.to_thread(_load_bundle_spec, bundle_bytes)
+            if bundled_spec is not None:
+                from omnigent.models.model_catalog import spec_harness
+
+                bundled_harness = spec_harness(bundled_spec)
+                availability_error = await _validate_subagent_model_availability(
+                    raw_bundle_model,
+                    raw_bundle_model,
+                    sub_agent_name=getattr(bundled_spec, "name", None) or source.name,
+                    agent_spec=bundled_spec,
+                    harness=bundled_harness,
+                    worker_spec=bundled_spec,
+                )
+                if availability_error is not None:
+                    return json.dumps(
+                        {"error": f"sys_session_create 'model' rejected: {availability_error}"}
+                    )
         metadata["labels"] = {EXPLICIT_MODEL_LABEL_KEY: "1"}
     try:
         resp = await server_client.post(

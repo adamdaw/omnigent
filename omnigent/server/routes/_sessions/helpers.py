@@ -11478,6 +11478,17 @@ def _reject_server_reserved_label_seed(
             " and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    # The explicit-model marker is only honored when paired with a caller's
+    # create-time ``model_override``; disallow client writes via PATCH so a
+    # running session's routing-precedence provenance cannot be spoofed later.
+    from omnigent.runner.subagent_routing import EXPLICIT_MODEL_LABEL_KEY
+
+    if not at_creation and EXPLICIT_MODEL_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {EXPLICIT_MODEL_LABEL_KEY!r} is set only when a session is created"
+            " and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
     # The archive timestamp is stamped by the server on the archive transition
     # only; a client write would forge the retention clock, including on shared
     # sessions the caller does not own.

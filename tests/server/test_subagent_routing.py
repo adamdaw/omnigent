@@ -1474,3 +1474,147 @@ def test_off_gateway_candidates_keep_catalog_spelling_without_gateway_arms() -> 
         allow_static_fallback=False,
     )
     assert offered == {"codex-native": ["glm-5-2"]}
+
+
+async def test_explicit_long_context_suffix_preserved_on_cross_harness_redirect() -> None:
+    """Cross-harness redirects preserve ``[1m]`` context-window variants."""
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
+    req = _request(harness="codex-native", prompt=None, requested_model=f"{CLAUDE_MODEL}[1m]")
+    decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        cross_harness=True,
+    )
+    assert client.calls == []
+    assert decision.action == "redirect"
+    assert decision.harness == "claude-native"
+    assert decision.model == f"{CLAUDE_MODEL}[1m]"
+
+
+async def test_explicit_long_context_suffix_preserved_on_gateway_alias_rewrite_and_redirect() -> (
+    None
+):
+    """Gateway aliasing normalizes the base id and reattaches ``[1m]``."""
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
+    same_harness = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="codex-native", prompt=None, requested_model=f"{GLM_MODEL}[1m]"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [GPT_MODEL, GLM_MODEL]},
+    )
+    assert client.calls == []
+    assert same_harness.action == "rewrite"
+    assert same_harness.model == f"{GLM_SERVABLE}[1m]"
+
+    cross = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="claude-native", requested_model=f"{GLM_MODEL}[1m]"),
+        caps=FakeCaps(routing_client=client),
+        cross_harness=True,
+    )
+    assert client.calls == []
+    assert cross.action == "redirect"
+    assert cross.harness == "codex-native"
+    assert cross.model == f"{GLM_SERVABLE}[1m]"
+
+
+async def test_explicit_request_not_falsely_denied_by_static_or_unverified_candidates() -> None:
+    """Static fallbacks and ``verified=False`` catalogs never falsely deny valid CLI models."""
+    client = FakeRoutingClient(RoutingResult(model=GPT_MODEL, rationale="default arm"))
+    req = _request(harness="codex-native", prompt=None, requested_model="gpt-6-astra")
+
+    static_decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        catalog=None,
+        allow_static_fallback=True,
+    )
+    assert client.calls == []
+    assert static_decision.action == "allow"
+    assert static_decision.model == "gpt-6-astra"
+    assert "unverified" in static_decision.rationale
+
+    unverified_decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [GPT_MODEL]},
+        catalog_verified={"self": False},
+        gateway_backed=False,
+        allow_static_fallback=False,
+    )
+    assert client.calls == []
+    assert unverified_decision.action == "allow"
+    assert unverified_decision.model == "gpt-6-astra"
+
+
+async def test_explicit_request_denied_under_verified_empty_catalog_with_static_fallback() -> None:
+    """A verified-empty catalog fails loud instead of falling open to static candidates."""
+    client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="would substitute"))
+    req = _request(requested_model=CLAUDE_MODEL)
+    decision = await resolve_subagent_route(
+        "conv_1",
+        req,
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": []},
+        catalog_verified={"self": True},
+        allow_static_fallback=True,
+    )
+    assert client.calls == []
+    assert decision.action == "deny"
+    assert decision.model is None
+    assert "verified model catalog lists no available models" in decision.rationale
+
+
+async def test_explicit_pi_local_models_json_in_pretooluse_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hook allows declared local pi models and denies typos/empty providers even sans catalog."""
+    (tmp_path / "models.json").write_text(
+        json.dumps(
+            {
+                "providers": {
+                    "local-vllm": {"models": [{"id": "qwen38-flash-next"}]},
+                    "local-empty": {"models": []},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+
+    client = FakeRoutingClient(RoutingResult(model=CLAUDE_MODEL, rationale="ignored"))
+    allowed = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="pi", requested_model="local-vllm/qwen38-flash-next"),
+        caps=FakeCaps(routing_client=client),
+        catalog={"self": [CLAUDE_MODEL]},
+        catalog_verified={"self": True},
+    )
+    assert client.calls == []
+    assert allowed.action == "allow"
+    assert allowed.model == "local-vllm/qwen38-flash-next"
+
+    typo = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="pi", requested_model="local-vllm/qwen38-typo"),
+        caps=FakeCaps(routing_client=client),
+        catalog=None,
+        allow_static_fallback=False,
+    )
+    assert client.calls == []
+    assert typo.action == "deny"
+    assert "not configured under pi provider 'local-vllm'" in typo.rationale
+
+    empty_provider = await resolve_subagent_route(
+        "conv_1",
+        _request(harness="pi", requested_model="local-empty/any-model"),
+        caps=FakeCaps(routing_client=client),
+        catalog=None,
+        allow_static_fallback=False,
+    )
+    assert client.calls == []
+    assert empty_provider.action == "deny"
+    assert "declares no models" in empty_provider.rationale

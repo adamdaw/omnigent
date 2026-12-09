@@ -9,7 +9,10 @@ charset rejects anything shell- or flag-shaped before it is persisted.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+from pathlib import Path
 
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
@@ -319,4 +322,97 @@ def harness_supports_model_override(harness: str | None) -> bool:
     return (
         is_native_harness(harness)
         or canonicalize_harness(harness) in _SDK_MODEL_OVERRIDE_HARNESSES
+    )
+
+
+_VARIANT_SUFFIX_RE = re.compile(r"(\[[^\]]+\])$")
+_PI_HARNESS_CANONICAL_NAMES: frozenset[str] = frozenset({"pi", "pi-native", "native-pi"})
+
+
+def is_pi_harness(harness: str | None) -> bool:
+    """Return whether *harness* identifies a Pi harness."""
+    if not harness:
+        return False
+    canon = (canonicalize_harness(harness) or harness).lower().replace("_", "-")
+    return canon in _PI_HARNESS_CANONICAL_NAMES
+
+
+def split_model_variant(model: str) -> tuple[str, str]:
+    """Split a trailing bracketed context/variant suffix from a model id.
+
+    Example: ``"databricks-glm-5-2[1m]"`` -> ``("databricks-glm-5-2", "[1m]")``;
+    ``"claude-opus-4-8"`` -> ``("claude-opus-4-8", "")``.
+    """
+    match = _VARIANT_SUFFIX_RE.search(model)
+    if match is None:
+        return model, ""
+    suffix = match.group(1)
+    base = model[: -len(suffix)]
+    if not base:
+        return model, ""
+    return base, suffix
+
+
+def pi_models_json_path() -> Path:
+    """Return the path to Pi's local ``models.json`` configuration."""
+    env_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser() / "models.json"
+    return Path.home() / ".pi" / "agent" / "models.json"
+
+
+def check_pi_local_models_json(model: str) -> tuple[bool, str | None]:
+    """Check a ``provider/model`` id against Pi's local ``models.json``.
+
+    :param model: Requested model id, e.g. ``"local-vllm/qwen38-flash-next"``.
+    :returns: ``(matched_local_provider, error_message)``.
+        - ``(True, None)``: *model* matches a declared model under a local
+          ``models.json`` provider and is valid (bypassing cloud catalog checks).
+        - ``(True, "...")``: *model* names a configured ``models.json`` provider
+          with an explicit ``models`` list (including an empty list) that does
+          not contain this model id — fail loud.
+        - ``(False, None)``: ``models.json`` is absent/unreadable, does not
+          declare this provider prefix, or omits a ``models`` list; caller falls
+          through to standard checks.
+    """
+    if "/" not in model:
+        return False, None
+    provider_name, model_id = model.split("/", 1)
+    if not provider_name or not model_id:
+        return False, None
+    models_path = pi_models_json_path()
+    try:
+        raw = json.loads(models_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(raw, dict):
+        return False, None
+    providers = raw.get("providers")
+    if not isinstance(providers, dict) or provider_name not in providers:
+        return False, None
+    provider_cfg = providers.get(provider_name)
+    if not isinstance(provider_cfg, dict):
+        return False, None
+    raw_models = provider_cfg.get("models")
+    if not isinstance(raw_models, list):
+        return False, None
+    declared_ids = [
+        entry["id"]
+        for entry in raw_models
+        if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+    ]
+    if not declared_ids:
+        return (
+            True,
+            f"model {model!r} is not configured under pi provider {provider_name!r} "
+            f"in {models_path}: provider declares no models.",
+        )
+    if model_id in declared_ids:
+        return True, None
+    sample = ", ".join(declared_ids[:8])
+    more = f" (+{len(declared_ids) - 8} more)" if len(declared_ids) > 8 else ""
+    return (
+        True,
+        f"model {model!r} is not configured under pi provider {provider_name!r} "
+        f"in {models_path}. Configured models: {sample}{more}.",
     )

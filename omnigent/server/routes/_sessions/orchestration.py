@@ -115,6 +115,7 @@ from omnigent.runner.subagent_routing import (
     ROUTING_PICKED_MODEL_LABEL_KEY,
     auto_harness_session,
     harness_family,
+    has_explicit_model_label,
     subagent_routing_enabled,
 )
 from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
@@ -8392,6 +8393,7 @@ async def _forward_event_to_runner(
     effective_runner_override = (
         body.model_override if body.model_override is not None else conv.model_override
     )
+    _auto_prior_model = conv.model_override
     # ── Auto-harness resolution ───────────────────────────────────────
     # When the session was created with harness_override="auto", the real
     # harness + model are determined here on the first message where user
@@ -8508,6 +8510,12 @@ async def _forward_event_to_runner(
     # before routing overwrites it: when the router picks something else the
     # attempt is recorded on the decision instead of silently vanishing.
     _attempted_override = effective_runner_override
+    # Captured before routing updates ``conv`` / ``effective_runner_override``
+    # so unapplied reports preserve the pre-decision model even when the pick
+    # is spelling-equivalent or ``effective_runner_override`` was cleared.
+    _pre_routing_model = (
+        effective_runner_override if effective_runner_override is not None else conv.model_override
+    )
     # A child that already carries a routing decision is done: its harness and
     # model were chosen on its first message and must not move again. Without
     # this the child clause below (which deliberately routes past an
@@ -8524,7 +8532,7 @@ async def _forward_event_to_runner(
     # A child whose dispatch named a model keeps it. An inherited parent model
     # carries no label, so it is still set aside by routing.
     _explicit_child_model = (
-        bool(conv.labels.get(EXPLICIT_MODEL_LABEL_KEY)) and conv.model_override is not None
+        has_explicit_model_label(conv.labels) and conv.model_override is not None
     )
     _should_route = (
         _routing_enabled
@@ -8807,7 +8815,7 @@ async def _forward_event_to_runner(
                         _routing_report(
                             _auto_card_model,
                             _auto_card_model == conv.model_override,
-                            conv.model_override,
+                            _auto_prior_model,
                         )
                     )
             if conv.parent_conversation_id is not None:
@@ -8862,7 +8870,7 @@ async def _forward_event_to_runner(
                 )
                 if routing_out is not None:
                     routing_out.update(
-                        _routing_report(_routed_model, not _turn_unapplied, _attempted_override)
+                        _routing_report(_routed_model, not _turn_unapplied, _pre_routing_model)
                     )
             # Mirror the routing decision into the parent session so the
             # orchestrator's transcript also shows which model was chosen
@@ -8901,20 +8909,29 @@ async def _forward_event_to_runner(
     return persisted_items[0].id
 
 
-def _routing_report(picked_model: str, applied: bool, prior_model: str | None) -> dict[str, Any]:
+def _routing_report(
+    picked_model: str,
+    applied: bool,
+    prior_model: str | None,
+    *,
+    applied_model: str | None = None,
+) -> dict[str, Any]:
     """
     Describe one routing decision for the message response.
 
     :param picked_model: The model the router chose.
     :param applied: Whether the session was switched onto it.
     :param prior_model: The model the session ran on before the decision.
+    :param applied_model: Optional concrete spelling actually applied to the
+        session (e.g. a native pane's own model vocabulary); falls back to
+        *picked_model* when omitted.
     :returns: ``{"picked_model", "applied", "model"}``; ``model`` is what the
         session runs on after the decision.
     """
     return {
         "picked_model": picked_model,
         "applied": applied,
-        "model": picked_model if applied else prior_model,
+        "model": (applied_model or picked_model) if applied else prior_model,
     }
 
 
@@ -9458,10 +9475,11 @@ async def _dispatch_session_event_to_runner_impl(
         # pane cannot take must not become ``model_override``, which would
         # disable routing for every later turn and misattribute usage.
         _native_applied_model: str | None = None
+        _native_prior_model = conv.model_override
         _native_report: dict[str, Any] | None = None
         if (
             _native_routing_enabled
-            and not (conv.labels.get(EXPLICIT_MODEL_LABEL_KEY) and conv.model_override is not None)
+            and not (has_explicit_model_label(conv.labels) and conv.model_override is not None)
             and (conv.model_override is None or conv.parent_conversation_id is not None)
         ):
             from omnigent.server.smart_routing import route_turn_or_decline
@@ -9620,7 +9638,8 @@ async def _dispatch_session_event_to_runner_impl(
                 _native_report = _routing_report(
                     _native_routed_model,
                     _native_applied_model is not None,
-                    conv.model_override,
+                    _native_prior_model,
+                    applied_model=_native_applied_model,
                 )
             if _native_parent_routing_on and conv.parent_conversation_id is not None:
                 await _emit_server_routing_decision(
@@ -13142,9 +13161,14 @@ async def _create_session_from_existing_agent(
     # applied codex verdict while running pi, and a ``claude-native`` worker
     # lost its terminal labels (skipped for forced-auto children below). Those
     # children route in their own family instead.
-    # The label only counts alongside a model: without one there is nothing to keep.
-    _explicit_model = model_override is not None and bool(
-        (body.labels or {}).get(EXPLICIT_MODEL_LABEL_KEY)
+    # Trust boundary: the explicit-model marker only counts when the caller
+    # actually supplied ``body.model_override`` AND set the exact ``"1"``
+    # sentinel (never ``"0"`` and never paired with a server-routed model).
+    # Any orphaned or non-``"1"`` label is stripped before persistence below.
+    _explicit_model = (
+        body.model_override is not None
+        and model_override is not None
+        and has_explicit_model_label(body.labels)
     )
     _force_auto_for_child = False
     _parent_for_routing: Conversation | None = None
@@ -13599,6 +13623,8 @@ async def _create_session_from_existing_agent(
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
+    if not _explicit_model:
+        initial_labels.pop(EXPLICIT_MODEL_LABEL_KEY, None)
     client_surface = resolve_session_surface(
         request.headers,
         parent_labels=_parent_for_routing.labels if _parent_for_routing is not None else None,
