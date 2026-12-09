@@ -12278,6 +12278,23 @@ async def _handle_advise_models_mcp(
                     break
         return _WORKER_NAME_TO_HARNESS.get(agent)
 
+    from omnigent.server.routing_constraints import (
+        RoutingConstraints,
+        no_eligible_worker_error,
+        validate_routing_decision,
+    )
+
+    _host_readiness: dict[str, Any] | None = None
+    _host_id = getattr(conv, "host_id", None) if conv is not None else None
+    if isinstance(_host_id, str) and _host_id:
+        _registry = get_server_host_registry()
+        if _registry is not None:
+            _conn = _registry.get(_host_id)
+            _hello = getattr(_conn, "hello", None) if _conn is not None else None
+            _configured = getattr(_hello, "configured_harnesses", None)
+            if isinstance(_configured, dict):
+                _host_readiness = _configured
+
     recommendations: list[dict[str, Any]] = []
     for task in tasks:
         if not isinstance(task, dict):
@@ -12288,6 +12305,24 @@ async def _handle_advise_models_mcp(
         if not isinstance(agents_spec, list) or not agents_spec:
             continue
 
+        try:
+            constraints = RoutingConstraints.from_payload(
+                task, configured_harnesses=_host_readiness
+            )
+        except ValueError as exc:
+            err = f"Invalid routing constraints: {exc}"
+            recommendations.append(
+                {
+                    "title": title,
+                    "agent": None,
+                    "model": None,
+                    "rejected": True,
+                    "error": err,
+                    "rationale": err,
+                }
+            )
+            continue
+
         # Build harness→models map for the routing client, plus two reverse
         # maps for resolving the chosen agent after the verdict:
         # - harness_to_agent: preferred path when the judge picks a harness
@@ -12296,8 +12331,11 @@ async def _handle_advise_models_mcp(
         # the same model appears in multiple harness lists.
         model_to_agent: dict[str, str] = {}
         harness_to_agent: dict[str, str] = {}
+        harness_key_to_real_harness: dict[str, str] = {}
         harness_models: dict[str, list[str]] = {}
         harness_ordering: dict[str, bool] = {}
+        constraint_rejection_reasons: list[str] = []
+        had_raw_candidates = False
         for agent_entry in agents_spec:
             if not isinstance(agent_entry, dict):
                 continue
@@ -12305,31 +12343,66 @@ async def _handle_advise_models_mcp(
             explicit_models: list[str] | None = agent_entry.get("models")
             if explicit_models is not None and not isinstance(explicit_models, list):
                 explicit_models = None
+            real_harness = _resolve_harness_for_worker(agent) or agent
             worker_ordered = True
             if explicit_models:
                 harness_key = agent  # use agent name as key when models are explicit
                 candidates = explicit_models
             else:
-                harness_key = _resolve_harness_for_worker(agent) or agent
+                harness_key = real_harness
                 # Prefer the worker name, then its normalized harness key.
                 worker = agent if (_runner_catalog or {}).get(agent) else harness_key
                 candidates = (_runner_catalog or {}).get(worker) or []
                 worker_ordered = _runner_ordering.get(worker, True)
             if candidates:
+                had_raw_candidates = True
+                eligible_for_worker: list[str] = []
+                if constraints is not None and not constraints.is_empty:
+                    for m in candidates:
+                        check = validate_routing_decision(
+                            harness=real_harness,
+                            model=m,
+                            constraints=constraints,
+                        )
+                        if check.ok:
+                            eligible_for_worker.append(m)
+                        else:
+                            first_v = check.violations[0]
+                            constraint_rejection_reasons.append(
+                                f"{agent}/{m} ({first_v.constraint}: {first_v.message})"
+                            )
+                else:
+                    eligible_for_worker = list(candidates)
+                if not eligible_for_worker:
+                    continue
                 harness_models.setdefault(harness_key, [])
                 harness_ordering[harness_key] = (
                     harness_ordering.get(harness_key, True) and worker_ordered
                 )
                 harness_to_agent.setdefault(harness_key, agent)
-                for m in candidates:
+                harness_key_to_real_harness.setdefault(harness_key, real_harness)
+                for m in eligible_for_worker:
                     if m not in model_to_agent:
                         model_to_agent[m] = agent
                         harness_models[harness_key].append(m)
 
         if not harness_models:
-            recommendations.append(
-                {"title": title, "agent": None, "model": None, "rationale": "no candidates"}
-            )
+            if had_raw_candidates and constraints is not None and not constraints.is_empty:
+                err = no_eligible_worker_error(constraint_rejection_reasons)
+                recommendations.append(
+                    {
+                        "title": title,
+                        "agent": None,
+                        "model": None,
+                        "rejected": True,
+                        "error": err,
+                        "rationale": err,
+                    }
+                )
+            else:
+                recommendations.append(
+                    {"title": title, "agent": None, "model": None, "rationale": "no candidates"}
+                )
             continue
         try:
             if backends.non_gateway:
@@ -12366,6 +12439,41 @@ async def _handle_advise_models_mcp(
             chosen_agent = (
                 harness_to_agent.get(verdict.harness) if verdict.harness else None
             ) or model_to_agent.get(verdict.model)
+            chosen_harness = (
+                harness_key_to_real_harness.get(verdict.harness)
+                if verdict.harness and verdict.harness in harness_key_to_real_harness
+                else (_resolve_harness_for_worker(chosen_agent) if chosen_agent else None)
+                or verdict.harness
+            )
+            if constraints is not None and not constraints.is_empty:
+                real_offered: dict[str, list[str]] = {}
+                for h_key, h_models in harness_models.items():
+                    real_h = harness_key_to_real_harness.get(h_key, h_key)
+                    real_offered.setdefault(real_h, []).extend(h_models)
+                post_check = validate_routing_decision(
+                    harness=chosen_harness,
+                    model=verdict.model,
+                    constraints=constraints,
+                    offered_candidates=real_offered,
+                )
+                if not post_check.ok:
+                    err = post_check.error_message()
+                    recommendations.append(
+                        {
+                            "title": title,
+                            "agent": None,
+                            "model": None,
+                            "rejected": True,
+                            "error": err,
+                            "violations": post_check.to_payload(),
+                            "rejected_recommendation": {
+                                "agent": chosen_agent,
+                                "model": verdict.model,
+                            },
+                            "rationale": err,
+                        }
+                    )
+                    continue
             recommendations.append(
                 {
                     "title": title,

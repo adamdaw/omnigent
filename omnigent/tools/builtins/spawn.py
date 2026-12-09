@@ -446,6 +446,86 @@ def _build_sys_session_send_schema(
                                             "creates the session; ignored on continuation sends."
                                         ),
                                     },
+                                    "routing_constraints": {
+                                        "type": "object",
+                                        "properties": {
+                                            "require_cross_vendor_review": {
+                                                "type": "boolean",
+                                                "description": (
+                                                    "Hard constraint: require the reviewer's "
+                                                    "model vendor family to differ from the "
+                                                    "implementer's."
+                                                ),
+                                            },
+                                            "implementer_model": {
+                                                "type": "string",
+                                                "description": (
+                                                    "Model id used by the implementer for "
+                                                    "cross-vendor review enforcement."
+                                                ),
+                                            },
+                                            "implementer_harness": {
+                                                "type": "string",
+                                                "description": (
+                                                    "Harness used by the implementer when its "
+                                                    "model id is unknown."
+                                                ),
+                                            },
+                                            "implementer_vendor": {
+                                                "type": "string",
+                                                "description": (
+                                                    "Explicit implementer vendor family "
+                                                    "(e.g. 'anthropic', 'openai', 'google')."
+                                                ),
+                                            },
+                                            "allowed_vendors": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Hard allowlist of permitted model vendor "
+                                                    "families."
+                                                ),
+                                            },
+                                            "disallowed_vendors": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Hard denylist of forbidden model vendor "
+                                                    "families."
+                                                ),
+                                            },
+                                            "disallowed_models": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Models excluded by prior failures or "
+                                                    "escalation policy."
+                                                ),
+                                            },
+                                            "prior_model_attempts": {
+                                                "type": "object",
+                                                "additionalProperties": {"type": "integer"},
+                                                "description": (
+                                                    "Prior attempt count per model id to enforce "
+                                                    "max_same_model_retries."
+                                                ),
+                                            },
+                                            "max_same_model_retries": {
+                                                "type": "integer",
+                                                "description": (
+                                                    "Maximum retries allowed on the same model "
+                                                    "(default 1 when prior_model_attempts is set)."
+                                                ),
+                                            },
+                                        },
+                                        "additionalProperties": False,
+                                        "description": (
+                                            "Optional hard routing constraints validated before "
+                                            "creating a sub-agent session (cross-vendor review "
+                                            "independence, vendor policy, escalation limits). "
+                                            "Violations fail clearly before launch."
+                                        ),
+                                    },
                                 },
                                 "required": ["input"],
                                 "additionalProperties": False,

@@ -2394,6 +2394,7 @@ async def route_session_harness(
     catalog: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
 ) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
     """Pick the best harness + model for a new session via the routing client.
 
@@ -2516,6 +2517,16 @@ async def route_session_harness(
     if not harness_models:
         return None, None, None, "No routable harnesses are available on this runner."
 
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import (
+            filter_eligible_candidates,
+            no_eligible_worker_error,
+        )
+
+        harness_models, _reject_reasons = filter_eligible_candidates(harness_models, constraints)
+        if not harness_models:
+            return None, None, None, no_eligible_worker_error(_reject_reasons)
+
     try:
         call = await route_with_fallback(
             backends,
@@ -2525,6 +2536,7 @@ async def route_session_harness(
             cost_ordered={
                 h: all(row.cost_tier for row in rows if row.id in harness_models[h])
                 for h, rows in harness_catalog.items()
+                if h in harness_models
             },
         )
     except Exception as exc:  # routing failures must not block session creation
@@ -2610,6 +2622,24 @@ async def route_session_harness(
             _redirected,
         )
         chosen_harness = _redirected
+
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import validate_routing_decision
+
+        check = validate_routing_decision(
+            harness=chosen_harness,
+            model=chosen_model,
+            constraints=constraints,
+            offered_candidates=harness_models,
+        )
+        if not check.ok:
+            _logger.info(
+                "smart_routing: rejected recommendation harness=%s model=%s: %s",
+                chosen_harness,
+                chosen_model,
+                check.error_message(),
+            )
+            return None, None, None, check.error_message()
 
     # The UI shows what the router said, not only what we could run — but only
     # when they are genuinely different models, not the same one spelled bare.

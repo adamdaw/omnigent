@@ -1949,6 +1949,24 @@ def register_hooks_routes(
             None,
             None,
         )
+        # Attach host readiness when the session is bound to a live host so
+        # hard availability constraints reject unready harnesses before spawn.
+        hook_constraints = route_request.constraints
+        if conv.host_id:
+            host_registry = getattr(request.app.state, "host_registry", None)
+            conn = host_registry.get(conv.host_id) if host_registry is not None else None
+            hello = getattr(conn, "hello", None) if conn is not None else None
+            configured = getattr(hello, "configured_harnesses", None)
+            if isinstance(configured, dict):
+                from dataclasses import replace as _dc_replace
+
+                from omnigent.server.routing_constraints import RoutingConstraints
+
+                hook_constraints = (
+                    _dc_replace(hook_constraints, configured_harnesses=configured)
+                    if hook_constraints is not None
+                    else RoutingConstraints(configured_harnesses=configured)
+                )
         decision = await resolve_subagent_route(
             session_id,
             route_request,
@@ -1960,6 +1978,7 @@ def register_hooks_routes(
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
             allow_static_fallback=gateway_backed,
+            constraints=hook_constraints,
             persist=store_persister(session_id, conversation_store),
         )
         return Response(

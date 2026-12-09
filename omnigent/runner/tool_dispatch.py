@@ -2859,6 +2859,21 @@ async def _execute_subagent_tool(
     except (ValueError, TypeError) as exc:
         return f"Error: sys_session_send invalid 'cost_budget': {exc}"
 
+    from omnigent.server.routing_constraints import (
+        RoutingConstraints,
+        validate_routing_decision,
+    )
+
+    raw_args_obj = args.get("args")
+    try:
+        routing_constraints = (
+            RoutingConstraints.from_payload(raw_args_obj)
+            if isinstance(raw_args_obj, dict)
+            else None
+        )
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'routing_constraints': {exc}"
+
     # By-session-id mode: post to an existing direct child instead of
     # spawning/continuing a named (agent, title) sub-agent.
     target_session_id = args.get("session_id")
@@ -3216,6 +3231,31 @@ async def _execute_subagent_tool(
                     agent_spec=agent_spec,
                     harness=child_harness,
                 )
+        if routing_constraints is not None and not routing_constraints.is_empty:
+            sub_spec_for_constraints = _find_subagent_spec(sub_agent_name, agent_spec)
+            spec_pinned_model = getattr(
+                getattr(sub_spec_for_constraints, "executor", None), "model", None
+            )
+            effective_dispatch_model = create_body.get("model_override") or (
+                spec_pinned_model
+                if isinstance(spec_pinned_model, str) and spec_pinned_model
+                else None
+            )
+            constraint_check = validate_routing_decision(
+                harness=child_harness,
+                model=(
+                    effective_dispatch_model
+                    if isinstance(effective_dispatch_model, str)
+                    else None
+                ),
+                constraints=routing_constraints,
+            )
+            if not constraint_check.ok:
+                return (
+                    f"Error: sys_session_send rejected for sub-agent "
+                    f"{sub_agent_name!r}: {constraint_check.error_message()}"
+                )
+
         # A dispatch that names no effort inherits the sub-agent spec's
         # ``executor.reasoning_effort``, so a worker's default is declared
         # once in its config instead of depending on the orchestrator

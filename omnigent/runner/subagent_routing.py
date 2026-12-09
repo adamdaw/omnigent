@@ -359,6 +359,7 @@ class SubagentRouteRequest:
     fork: bool = False
     parent_model: str | None = None
     requested_model: str | None = None
+    constraints: Any = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> SubagentRouteRequest:
@@ -366,8 +367,11 @@ class SubagentRouteRequest:
 
         :param payload: Decoded JSON object from the hook script.
         :returns: Parsed request.
-        :raises ValueError: If ``harness`` is missing or not a string.
+        :raises ValueError: If ``harness`` is missing or not a string, or if
+            any hard routing constraint field is malformed.
         """
+        from omnigent.server.routing_constraints import RoutingConstraints
+
         harness = payload.get("harness")
         if not isinstance(harness, str) or not harness.strip():
             raise ValueError("route-subagent body requires a non-empty 'harness' string")
@@ -376,6 +380,7 @@ class SubagentRouteRequest:
         prompt = payload.get("prompt")
         parent_model = payload.get("parent_model")
         requested_model = payload.get("requested_model")
+        constraints = RoutingConstraints.from_payload(payload)
         return cls(
             harness=harness.strip(),
             task_name=task_name[:_TASK_NAME_CAP] if isinstance(task_name, str) else "",
@@ -392,6 +397,7 @@ class SubagentRouteRequest:
             requested_model=(
                 requested_model if isinstance(requested_model, str) and requested_model else None
             ),
+            constraints=constraints,
         )
 
 
@@ -717,6 +723,7 @@ async def resolve_subagent_route(
     cross_harness: bool = False,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
     persist: Callable[[RoutingDecisionData], Awaitable[None]] | None = None,
 ) -> SubagentRouteDecision:
     """Decide what happens to one native-subagent spawn.
@@ -760,6 +767,7 @@ async def resolve_subagent_route(
         pi_local_providers=pi_local_providers,
         gateway_backed=gateway_backed,
         allow_static_fallback=allow_static_fallback,
+        constraints=constraints if constraints is not None else req.constraints,
     )
     if persist is not None:
         try:
@@ -1045,6 +1053,36 @@ def _resolve_explicit_requested_model(
     )
 
 
+def _enforce_decision_constraints(
+    req: SubagentRouteRequest,
+    decision: SubagentRouteDecision,
+    constraints: Any,
+    *,
+    offered_candidates: Mapping[str, list[str]] | None = None,
+) -> SubagentRouteDecision:
+    """Reject a non-deny decision that violates any active hard constraint."""
+    if constraints is None or constraints.is_empty or decision.action == "deny":
+        return decision
+    from omnigent.server.routing_constraints import validate_routing_decision
+
+    effective_harness = decision.harness or req.harness
+    effective_model = decision.model or req.requested_model or req.parent_model
+    check = validate_routing_decision(
+        harness=effective_harness,
+        model=effective_model,
+        constraints=constraints,
+        offered_candidates=offered_candidates,
+    )
+    if check.ok:
+        return decision
+    return SubagentRouteDecision(
+        action="deny",
+        rationale=check.error_message(),
+        raw_model=decision.raw_model or decision.model,
+        router_source=decision.router_source,
+    )
+
+
 async def _decide(
     session_id: str,
     req: SubagentRouteRequest,
@@ -1058,6 +1096,7 @@ async def _decide(
     pi_local_providers: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
 ) -> SubagentRouteDecision:
     if req.fork:
         return SubagentRouteDecision(
@@ -1081,7 +1120,7 @@ async def _decide(
     # Explicit model choices take precedence over automatic routing: validate
     # and honor (or deny clearly) before consulting any routing backend.
     if req.requested_model is not None:
-        return _resolve_explicit_requested_model(
+        explicit_decision = _resolve_explicit_requested_model(
             req,
             candidates,
             available_models=available_models,
@@ -1091,6 +1130,21 @@ async def _decide(
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
         )
+        return _enforce_decision_constraints(req, explicit_decision, constraints)
+
+    if constraints is not None and not constraints.is_empty and candidates:
+        from omnigent.server.routing_constraints import (
+            filter_eligible_candidates,
+            no_eligible_worker_error,
+        )
+
+        eligible_candidates, reject_reasons = filter_eligible_candidates(candidates, constraints)
+        if not eligible_candidates:
+            return SubagentRouteDecision(
+                action="deny",
+                rationale=no_eligible_worker_error(reject_reasons),
+            )
+        candidates = eligible_candidates
 
     # Always a task to score: a codex spawn with no prompt and no name routes
     # on the placeholder (see ``_routing_task``) so it lands on the router's
@@ -1109,10 +1163,16 @@ async def _decide(
 
     backends = backends_from_caps(caps)
     if select_router(backends, gateway_backed=gateway_backed) is None:
-        return _unavailable_decision("no routing client configured")
+        return _enforce_decision_constraints(
+            req, _unavailable_decision("no routing client configured"), constraints
+        )
 
     if not candidates:
-        return _unavailable_decision(f"no candidate models for harness {req.harness}")
+        return _enforce_decision_constraints(
+            req,
+            _unavailable_decision(f"no candidate models for harness {req.harness}"),
+            constraints,
+        )
 
     raised: str | None = None
     client: Any = backends.any()  # type: ignore[explicit-any]
@@ -1150,9 +1210,17 @@ async def _decide(
         detail = (
             raised or _opt_str(getattr(client, "last_error", None)) or "router returned no verdict"
         )
-        return _unavailable_decision(detail)
+        return _enforce_decision_constraints(req, _unavailable_decision(detail), constraints)
 
-    return replace(_decision_from_result(req, result, candidates), router_source=source)
+    verdict_decision = replace(
+        _decision_from_result(req, result, candidates), router_source=source
+    )
+    return _enforce_decision_constraints(
+        req,
+        verdict_decision,
+        constraints,
+        offered_candidates=candidates,
+    )
 
 
 def _requested_match(req: SubagentRouteRequest, model: str | None) -> bool:
