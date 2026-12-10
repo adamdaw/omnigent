@@ -10450,6 +10450,7 @@ async def _delete_native_bridge_dirs(
     *,
     server_client: httpx.AsyncClient | None,
     session_id: str,
+    preserve_resume_state: bool = False,
 ) -> None:
     """
     Remove native-harness bridge directories and attachment caches for a session.
@@ -10467,9 +10468,18 @@ async def _delete_native_bridge_dirs(
     label, so resolve those too (falling back to *session_id*, the un-rotated key);
     the remaining families key purely on *session_id*.
 
+    When *preserve_resume_state* is ``True`` (reversible teardowns such as
+    archive or shared-runner stop), harnesses that co-locate their native
+    conversation store inside the bridge directory (antigravity ``agy-home``,
+    codex ``codex-home``, pi ``sessions``) have their ephemeral tokens and
+    runtime files scrubbed while keeping the conversation store and
+    ``owner.pid`` intact for resume and 7-day orphan retention.
+
     :param server_client: Omnigent server client used to resolve rotated bridge
         id labels. ``None`` skips label resolution (session_id keys only).
     :param session_id: Omnigent session/conversation id, e.g. ``"conv_abc123"``.
+    :param preserve_resume_state: When ``True``, keep co-located native
+        conversation stores needed for a later resume.
     """
     from omnigent.harnesses.antigravity_native.bridge import (
         ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY,
@@ -10517,6 +10527,10 @@ async def _delete_native_bridge_dirs(
         bridge_dir_for_session_id as qwen_bridge_dir,
     )
     from omnigent.inner.native_attachments import attachment_cache_dir
+    from omnigent.native.native_bridge_common import (
+        OWNER_PID_FILENAME,
+        prune_ephemeral_bridge_entries,
+    )
 
     labels: dict[str, str] = {}
     if server_client is not None:
@@ -10525,13 +10539,30 @@ async def _delete_native_bridge_dirs(
             session_id=session_id,
         )
 
-    targets = {
+    antigravity_targets = {
         antigravity_bridge_dir(labels.get(ANTIGRAVITY_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
         antigravity_bridge_dir(session_id),
-        claude_bridge_dir(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
-        claude_bridge_dir(session_id),
+    }
+    codex_targets = {
         codex_bridge_dir(labels.get(CODEX_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
         codex_bridge_dir(session_id),
+    }
+    pi_targets = {pi_bridge_dir(session_id)}
+
+    preserved_targets: dict[Path, tuple[str, ...]] = {}
+    if preserve_resume_state:
+        for target in antigravity_targets:
+            preserved_targets[target] = ("agy-home", OWNER_PID_FILENAME)
+        for target in codex_targets:
+            preserved_targets[target] = ("codex-home", OWNER_PID_FILENAME)
+        for target in pi_targets:
+            preserved_targets[target] = ("sessions", OWNER_PID_FILENAME)
+
+    targets = {
+        *antigravity_targets,
+        claude_bridge_dir(labels.get(BRIDGE_ID_LABEL_KEY) or session_id),
+        claude_bridge_dir(session_id),
+        *codex_targets,
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
         hermes_bridge_dir(session_id),
@@ -10539,12 +10570,16 @@ async def _delete_native_bridge_dirs(
         kiro_bridge_dir(session_id),
         opencode_bridge_dir(labels.get(OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
         opencode_bridge_dir(session_id),
-        pi_bridge_dir(session_id),
+        *pi_targets,
         qwen_bridge_dir(session_id),
     }
     # A cache can survive a missing bridge directory, including after a reboot.
     targets.update(attachment_cache_dir(target) for target in tuple(targets))
     for target in targets:
+        keep_names = preserved_targets.get(target)
+        if keep_names is not None:
+            prune_ephemeral_bridge_entries(target, keep_names=keep_names)
+            continue
         try:
             shutil.rmtree(target, ignore_errors=False)
         except FileNotFoundError:

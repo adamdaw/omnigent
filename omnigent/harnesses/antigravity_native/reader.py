@@ -863,6 +863,103 @@ class _RecoveryScanLog:
     foreign_misses: dict[str, int] = field(default_factory=dict)
 
 
+def _adopt_pane_typed_cascade(
+    bridge_dir: Path,
+    state: AntigravityNativeBridgeState,
+    *,
+    scan_log: _RecoveryScanLog,
+    reason: str,
+    skip_if_present: str | None = None,
+) -> str | None:
+    """
+    Scan this session's own pane for a typed-into root cascade and adopt it.
+
+    Shared by placeholder recovery and missing-resume recovery. Enforces the
+    cold-start safety discipline: pane-scoped port (no local pane, no scan),
+    typed-into root cascades only, conversation db present under this session's
+    own Gemini dir (a foreign agy writes to its own), and compare-and-swap
+    persistence against *state*.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param state: Bridge state snapshot expected to remain unchanged during scan.
+    :param scan_log: Per-discovery warning throttling state.
+    :param reason: Short human-readable reason for INFO/DEBUG log lines.
+    :param skip_if_present: Optional cascade id that, if still hosted by this
+        pane's agy, aborts recovery (used when verifying a resume id is missing).
+    :returns: The adopted cascade id (persisted), or ``None`` this round.
+    """
+    info = read_tmux_info(bridge_dir)
+    if info is None:
+        return None
+    socket_path = Path(info["socket_path"])
+    if not socket_path.exists():
+        # A socket that is not on this host cannot scope the scan (and its pane
+        # cannot have delivered a web turn from here); skip this round.
+        return None
+    port = resolve_cold_start_agy_rpc_port(socket_path, info["tmux_target"], log=scan_log.port_log)
+    if port is None:
+        return None
+    try:
+        body = get_all_cascade_trajectories(port)
+    except (httpx.HTTPError, ValueError) as exc:
+        _logger.debug(
+            "agy cascade recovery (%s): GetAllCascadeTrajectories failed; retrying "
+            "next round: port=%s error=%r",
+            reason,
+            port,
+            exc,
+        )
+        return None
+    summaries = body.get("trajectorySummaries")
+    if not isinstance(summaries, dict):
+        return None
+    if skip_if_present is not None and (
+        skip_if_present in summaries or _conversation_matches(port, skip_if_present)
+    ):
+        return None
+    cascade_id = _typed_root_cascade(summaries)
+    if cascade_id is None or cascade_id == skip_if_present:
+        return None
+    if not agy_conversation_db(bridge_dir, cascade_id).is_file():
+        # agy writes the db shortly after listing the cascade, so the first miss is
+        # usually that lag; a repeat miss means a foreign agy and is reported once.
+        misses = scan_log.foreign_misses.get(cascade_id, 0)
+        _logger.log(
+            logging.WARNING if misses == 1 else logging.DEBUG,
+            "agy placeholder recovery: typed cascade %s on port %s is not (yet) in this "
+            "session's Gemini dir (a foreign agy, or agy has not written it yet); "
+            "refusing to adopt.",
+            cascade_id,
+            port,
+        )
+        scan_log.foreign_misses[cascade_id] = misses + 1
+        return None
+    # The scan took seconds: a cold-start may have bound a real id, or a recreated
+    # terminal reseeded state. Write only over the state this scan read.
+    try:
+        adopted = update_conversation_id(bridge_dir, cascade_id, expected_state=state)
+    except OSError as exc:
+        # A transient write failure must not end discovery; the next round retries.
+        _logger.warning(
+            "agy cascade recovery (%s): could not persist cascade %s; retrying next "
+            "round: bridge_dir=%s error=%r",
+            reason,
+            cascade_id,
+            bridge_dir,
+            exc,
+        )
+        return None
+    if not adopted:
+        return None
+    _logger.info(
+        "agy reader adopted the TUI-minted cascade past %s: bridge_dir=%s cascade=%s",
+        reason,
+        bridge_dir,
+        cascade_id,
+    )
+    return cascade_id
+
+
 def _recover_placeholder_cascade(
     bridge_dir: Path, *, scan_log: _RecoveryScanLog | None = None
 ) -> str | None:
@@ -886,70 +983,57 @@ def _recover_placeholder_cascade(
     state = read_bridge_state(bridge_dir)
     if state is None or not is_placeholder_conversation_id(state.conversation_id):
         return None
-    info = read_tmux_info(bridge_dir)
-    if info is None:
-        return None
-    socket_path = Path(info["socket_path"])
-    if not socket_path.exists():
-        # A socket that is not on this host cannot scope the scan (and its pane
-        # cannot have delivered a web turn from here); skip this round.
-        return None
-    port = resolve_cold_start_agy_rpc_port(socket_path, info["tmux_target"], log=log.port_log)
-    if port is None:
-        return None
-    try:
-        body = get_all_cascade_trajectories(port)
-    except (httpx.HTTPError, ValueError) as exc:
-        _logger.debug(
-            "agy placeholder recovery: GetAllCascadeTrajectories failed; retrying "
-            "next round: port=%s error=%r",
-            port,
-            exc,
-        )
-        return None
-    summaries = body.get("trajectorySummaries")
-    if not isinstance(summaries, dict):
-        return None
-    cascade_id = _typed_root_cascade(summaries)
-    if cascade_id is None:
-        return None
-    if not agy_conversation_db(bridge_dir, cascade_id).is_file():
-        # agy writes the db shortly after listing the cascade, so the first miss is
-        # usually that lag; a repeat miss means a foreign agy and is reported once.
-        misses = log.foreign_misses.get(cascade_id, 0)
-        _logger.log(
-            logging.WARNING if misses == 1 else logging.DEBUG,
-            "agy placeholder recovery: typed cascade %s on port %s is not (yet) in this "
-            "session's Gemini dir (a foreign agy, or agy has not written it yet); "
-            "refusing to adopt.",
-            cascade_id,
-            port,
-        )
-        log.foreign_misses[cascade_id] = misses + 1
-        return None
-    # The scan took seconds: a cold-start may have bound a real id, or a recreated
-    # terminal reseeded the placeholder. Write only over the state this scan read.
-    try:
-        adopted = update_conversation_id(bridge_dir, cascade_id, expected_state=state)
-    except OSError as exc:
-        # A transient write failure must not end discovery; the next round retries.
-        _logger.warning(
-            "agy placeholder recovery: could not persist cascade %s; retrying next "
-            "round: bridge_dir=%s error=%r",
-            cascade_id,
-            bridge_dir,
-            exc,
-        )
-        return None
-    if not adopted:
-        return None
-    _logger.info(
-        "agy reader adopted the TUI-minted cascade past a stale placeholder "
-        "(cold-start never bound a real id): bridge_dir=%s cascade=%s",
+    return _adopt_pane_typed_cascade(
         bridge_dir,
-        cascade_id,
+        state,
+        scan_log=log,
+        reason="a stale placeholder (cold-start never bound a real id)",
     )
-    return cascade_id
+
+
+def _recover_missing_resume_cascade(
+    bridge_dir: Path,
+    expected_cascade_id: str,
+    *,
+    scan_log: _RecoveryScanLog | None = None,
+) -> str | None:
+    """
+    Adopt agy's live TUI-minted cascade when a resumed conversation id is missing.
+
+    If ``agy --conversation <id>`` could not find *expected_cascade_id* in this
+    session's isolated Gemini dir, agy ignores ``--conversation`` and mints a
+    fresh UUID on the first turn. Without recovery, discovery would poll
+    ``GetConversationMetadata(expected_cascade_id)`` -> 404 forever and never
+    mirror replies back to the web chat.
+
+    Guarded conservatively: refuses to replace *expected_cascade_id* while its
+    own conversation db exists on disk, or if this pane's agy still lists it,
+    and enforces the same pane-scoped + local-db ownership checks as placeholder
+    recovery.
+
+    :param bridge_dir: Native Antigravity bridge directory.
+    :param expected_cascade_id: The non-placeholder conversation id currently in
+        bridge state that failed RPC port resolution.
+    :param scan_log: Per-discovery warning throttling state.
+    :returns: The newly adopted cascade id (persisted), or ``None`` this round.
+    """
+    log = scan_log if scan_log is not None else _RecoveryScanLog()
+    state = read_bridge_state(bridge_dir)
+    if (
+        state is None
+        or state.conversation_id != expected_cascade_id
+        or is_placeholder_conversation_id(state.conversation_id)
+    ):
+        return None
+    if agy_conversation_db(bridge_dir, expected_cascade_id).is_file():
+        return None
+    return _adopt_pane_typed_cascade(
+        bridge_dir,
+        state,
+        scan_log=log,
+        reason=f"missing resume conversation {expected_cascade_id}",
+        skip_if_present=expected_cascade_id,
+    )
 
 
 async def _discover(
@@ -967,10 +1051,10 @@ async def _discover(
     that confirms ownership of that cascade. Discovery work (file read + blocking
     httpx TLS probes) runs in a worker thread so the event loop stays responsive.
 
-    While the placeholder persists, the loop retries the recovery scan
-    (:func:`_recover_placeholder_cascade`) every
-    :data:`_PLACEHOLDER_RECOVERY_INTERVAL_S` and awaits ``on_adopted`` as soon as
-    an adoption is persisted, before the port resolves.
+    While the placeholder persists — or while a seeded resume id is missing on
+    disk and cannot bind a live port — the loop retries the pane-scoped recovery
+    scan every :data:`_PLACEHOLDER_RECOVERY_INTERVAL_S` and awaits ``on_adopted``
+    as soon as an adoption is persisted, before the port resolves.
 
     Readiness is checked BEFORE ``stop`` each round, so a discovery that resolves
     immediately consumes none of the caller's poll budget — ``stop`` is a
@@ -1000,6 +1084,19 @@ async def _discover(
                 await on_adopted(cascade_id)
         if cascade_id is not None:
             port = await asyncio.to_thread(_resolve_rpc_port, cascade_id)
+            if port is None and time.monotonic() >= next_recovery_at:
+                next_recovery_at = time.monotonic() + _PLACEHOLDER_RECOVERY_INTERVAL_S
+                recovered = await asyncio.to_thread(
+                    _recover_missing_resume_cascade,
+                    bridge_dir,
+                    cascade_id,
+                    scan_log=scan_log,
+                )
+                if recovered is not None:
+                    cascade_id = recovered
+                    if on_adopted is not None:
+                        await on_adopted(cascade_id)
+                    port = await asyncio.to_thread(_resolve_rpc_port, cascade_id)
             if port is not None:
                 _logger.info(
                     "agy RPC reader bound: bridge_dir=%s cascade=%s port=%s",

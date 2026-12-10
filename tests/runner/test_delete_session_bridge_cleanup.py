@@ -173,6 +173,55 @@ async def test_cleanup_resources_removes_native_bridge_dir(
     assert not attachment_cache_dir(bridge_dir).exists()
 
 
+@pytest.mark.parametrize(
+    ("family", "retained_relpath"),
+    [
+        ("antigravity", "agy-home/.gemini/antigravity-cli/conversations/conv.db"),
+        ("codex", "codex-home/sessions/rollout.jsonl"),
+        ("pi", "sessions/session.jsonl"),
+    ],
+)
+async def test_delete_session_preserve_resume_state_scrubs_secrets_but_keeps_store(
+    client: httpx.AsyncClient,
+    family: str,
+    retained_relpath: str,
+) -> None:
+    """Reversible teardowns (archive / shared-runner stop) keep co-located stores."""
+    session_id = f"conv_{uuid.uuid4().hex}"
+    bridge_dir = BRIDGE_DIR_RESOLVERS[family](session_id)
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+    (bridge_dir / "bridge.json").write_text('{"token": "secret"}')
+    (bridge_dir / "state.json").write_text('{"conversation_id": "stale"}')
+    (bridge_dir / "owner.pid").write_text("999999")
+    retained_file = bridge_dir / retained_relpath
+    retained_file.parent.mkdir(parents=True, exist_ok=True)
+    retained_file.write_text("persisted-conversation")
+
+    cached = materialize_attachment(
+        {
+            "type": "input_file",
+            "filename": "note.txt",
+            "file_data": "data:text/plain;base64,aGk=",
+        },
+        bridge_dir,
+    )
+    assert cached is not None
+
+    resp = await client.delete(
+        f"/v1/sessions/{session_id}",
+        params={"preserve_resume_state": "true"},
+    )
+    assert resp.status_code == 200
+
+    assert retained_file.is_file(), (
+        f"{family} resume store must survive preserve_resume_state=true"
+    )
+    assert (bridge_dir / "owner.pid").is_file(), "owner.pid must remain for 7-day orphan retention"
+    assert not (bridge_dir / "bridge.json").exists(), "ephemeral bridge secret must be scrubbed"
+    assert not (bridge_dir / "state.json").exists(), "ephemeral runtime state must be scrubbed"
+    assert not attachment_cache_dir(bridge_dir).exists()
+
+
 # ── #3728: spec-fill generation guard ───────────────────────────────────────
 
 _AGENT_ID_GENERATION = "ag_test_generation"

@@ -4108,7 +4108,10 @@ def create_runner_app(
         )
 
     @app.delete("/v1/sessions/{session_id}")
-    async def delete_session(session_id: str) -> JSONResponse:
+    async def delete_session(
+        session_id: str,
+        preserve_resume_state: bool = False,
+    ) -> JSONResponse:
         resource_registry.note_terminal_control_request(session_id, "delete_session")
         _cancel_claude_prompt_waiter(session_id)
         _session_message_buffers.pop(session_id, None)
@@ -4202,6 +4205,7 @@ def create_runner_app(
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,
+            preserve_resume_state=preserve_resume_state,
         )
 
         # The SDK harnesses' router is started here (not by a terminal launch

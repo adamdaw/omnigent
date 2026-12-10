@@ -1091,9 +1091,13 @@ async def _archive_stop(
         )
         if runner_client is not None:
             # Tunnel transports ignore HTTPX timeouts; bound headers and body consumption.
+            # Archive is reversible: keep co-located native conversation stores so
+            # unarchiving and resuming continues the native conversation.
             response = await asyncio.wait_for(
                 runner_client.delete(
-                    f"/v1/sessions/{session_id}", timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S
+                    f"/v1/sessions/{session_id}",
+                    params={"preserve_resume_state": "true"},
+                    timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S,
                 ),
                 timeout=_ARCHIVE_SESSION_TEARDOWN_TIMEOUT_S,
             )

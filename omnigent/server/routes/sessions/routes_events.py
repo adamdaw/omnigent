@@ -2342,7 +2342,9 @@ def register_events_routes(
                     if cleanup_client is None:
                         raise ConnectionError("Shared session runner is unavailable")
                     cleanup_resp = await cleanup_client.delete(
-                        f"/v1/sessions/{session_id}", timeout=60.0
+                        f"/v1/sessions/{session_id}",
+                        params={"preserve_resume_state": "true"},
+                        timeout=60.0,
                     )
                     cleanup_resp.raise_for_status()
                 except (httpx.HTTPError, ConnectionError) as exc:

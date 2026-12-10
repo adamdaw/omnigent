@@ -329,6 +329,7 @@ async def test_archive_tears_down_host_spawned_runner(
         assert [(request.method, request.url.path) for request in requests] == [
             ("DELETE", f"/v1/sessions/{session_id}")
         ]
+        assert requests[0].url.params.get("preserve_resume_state") == "true"
         failures = [
             record
             for record in caplog.records
