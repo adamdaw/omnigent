@@ -13,6 +13,7 @@ import {
   TerminalSession,
   WHEEL_REPORTS_MAX_PER_EVENT,
   applyTerminalCopy,
+  attachMobileTerminalInputGuard,
   decodeTerminalClipboardBase64,
   hadRecentTerminalInput,
   isUnexpectedTerminalClose,
@@ -21,6 +22,7 @@ import {
   parseTerminalClipboardMessage,
   resolveTerminalWorkspaceFileLink,
   sgrWheelReports,
+  shouldUseMobileTerminalInputGuard,
   terminalTheme,
   terminalKeyEventPayload,
   touchScrollPayload,
@@ -1355,5 +1357,186 @@ describe("TerminalSession", () => {
     const observer = FakeResizeObserver.instances[0];
     expect(observer.observed).toContain(container);
     session.dispose();
+  });
+});
+
+describe("attachMobileTerminalInputGuard", () => {
+  function setupGuard() {
+    const container = document.createElement("div");
+    const textarea = document.createElement("textarea");
+    container.appendChild(textarea);
+    document.body.appendChild(container);
+    const sent: string[] = [];
+    const xtermObserved: string[] = [];
+    // Simulate xterm's own capture-phase keydown/input and bubble composition
+    // listeners registered directly on the helper textarea.
+    textarea.addEventListener("keydown", () => xtermObserved.push("keydown"), true);
+    textarea.addEventListener("input", () => xtermObserved.push("input"), true);
+    textarea.addEventListener("compositionstart", () => xtermObserved.push("compositionstart"));
+    textarea.addEventListener("compositionend", () => xtermObserved.push("compositionend"));
+
+    const ctl = new AbortController();
+    attachMobileTerminalInputGuard(container, textarea, (data) => sent.push(data), ctl.signal);
+
+    return {
+      container,
+      textarea,
+      sent,
+      xtermObserved,
+      cleanup: () => {
+        ctl.abort();
+        container.remove();
+      },
+    };
+  }
+
+  it("commits composed words once, clears textarea between words, and blocks xterm IME races", () => {
+    const { textarea, sent, xtermObserved, cleanup } = setupGuard();
+    try {
+      // Simulate Android Gboard typing "glitching on me" via composition + space.
+      const key229 = new KeyboardEvent("keydown", { key: "Unidentified", bubbles: true });
+      Object.defineProperty(key229, "keyCode", { value: 229 });
+      textarea.dispatchEvent(key229);
+
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      textarea.value = "glitching";
+      textarea.dispatchEvent(
+        new CompositionEvent("compositionupdate", { data: "glitching", bubbles: true }),
+      );
+      textarea.dispatchEvent(
+        new InputEvent("input", {
+          inputType: "insertCompositionText",
+          data: "glitching",
+          isComposing: true,
+          bubbles: true,
+        }),
+      );
+      textarea.dispatchEvent(
+        new CompositionEvent("compositionend", { data: "glitching", bubbles: true }),
+      );
+      // Browser echo immediately following compositionend must be ignored.
+      textarea.dispatchEvent(
+        new InputEvent("input", {
+          inputType: "insertFromComposition",
+          data: "glitching",
+          bubbles: true,
+        }),
+      );
+      expect(textarea.value).toBe("");
+
+      // Space inserted as insertText after composition commits.
+      textarea.value = " ";
+      textarea.dispatchEvent(
+        new InputEvent("input", { inputType: "insertText", data: " ", bubbles: true }),
+      );
+      expect(textarea.value).toBe("");
+
+      // Second word starts from an empty textarea (no accumulated prior text).
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      textarea.value = "on";
+      textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "on", bubbles: true }));
+
+      expect(sent).toEqual(["glitching", " ", "on"]);
+      expect(xtermObserved).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("translates mobile empty-textarea backspace and enter into DEL and CR without double-send", () => {
+    const { textarea, sent, xtermObserved, cleanup } = setupGuard();
+    try {
+      const key229 = new KeyboardEvent("keydown", { key: "Unidentified", bubbles: true });
+      Object.defineProperty(key229, "keyCode", { value: 229 });
+      textarea.dispatchEvent(key229);
+
+      const delBefore = new InputEvent("beforeinput", {
+        inputType: "deleteContentBackward",
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(delBefore);
+      expect(delBefore.defaultPrevented).toBe(true);
+      // Even if a quirky browser still dispatches input after prevented beforeinput,
+      // DEL is emitted only once.
+      textarea.dispatchEvent(
+        new InputEvent("input", { inputType: "deleteContentBackward", bubbles: true }),
+      );
+
+      const enterBefore = new InputEvent("beforeinput", {
+        inputType: "insertLineBreak",
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(enterBefore);
+      expect(enterBefore.defaultPrevented).toBe(true);
+
+      expect(sent).toEqual(["\x7f", "\r"]);
+      expect(xtermObserved).toEqual([]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("does not emit DEL for backspace while editing an in-flight composition", () => {
+    const { textarea, sent, cleanup } = setupGuard();
+    try {
+      textarea.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      textarea.value = "glitc";
+      textarea.dispatchEvent(
+        new CompositionEvent("compositionupdate", { data: "glitc", bubbles: true }),
+      );
+      const delDuringComp = new InputEvent("beforeinput", {
+        inputType: "deleteContentBackward",
+        bubbles: true,
+        cancelable: true,
+      });
+      textarea.dispatchEvent(delDuringComp);
+      expect(delDuringComp.defaultPrevented).toBe(false);
+      expect(sent).toEqual([]);
+
+      textarea.dispatchEvent(
+        new CompositionEvent("compositionend", { data: "glit", bubbles: true }),
+      );
+      expect(sent).toEqual(["glit"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("lets non-IME hardware keys and pastes pass through to xterm", () => {
+    const { textarea, sent, xtermObserved, cleanup } = setupGuard();
+    try {
+      textarea.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true }),
+      );
+      // A following beforeinput(insertLineBreak) from that hardware Enter is suppressed.
+      textarea.dispatchEvent(
+        new InputEvent("beforeinput", {
+          inputType: "insertLineBreak",
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      textarea.dispatchEvent(
+        new InputEvent("input", { inputType: "insertFromPaste", data: "pasted", bubbles: true }),
+      );
+
+      expect(sent).toEqual([]);
+      expect(xtermObserved).toEqual(["keydown", "input"]);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("detects mobile touch browsers without triggering on desktop jsdom", () => {
+    expect(shouldUseMobileTerminalInputGuard()).toBe(false);
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockReturnValue({ matches: true }) as typeof window.matchMedia;
+    try {
+      expect(shouldUseMobileTerminalInputGuard()).toBe(true);
+    } finally {
+      window.matchMedia = originalMatchMedia;
+    }
   });
 });
