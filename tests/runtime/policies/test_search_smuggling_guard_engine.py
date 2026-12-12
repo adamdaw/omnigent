@@ -207,3 +207,24 @@ async def test_without_a_declared_guard_nothing_is_checked(
     stored = conversation_store.get_conversation(conversation.id)
     assert stored is not None
     assert STATE_KEY not in stored.session_state
+
+
+@pytest.mark.asyncio
+async def test_child_evidence_does_not_ground_the_parent(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Reverse isolation: a sub-agent's retrieved values stay in its conversation."""
+    spec = _bundle(parent_guard=True)
+    root = conversation_store.create_conversation()
+    child = _child(conversation_store, root)
+
+    await _evaluate(spec, child, conversation_store, _request("Research the Widget Pro."))
+    await _evaluate(spec, child, conversation_store, _tool_result("Now $1,199 in stock"))
+    child_call = await _evaluate(spec, child, conversation_store, _tool_call(_GUESS))
+    assert child_call.action == PolicyAction.ALLOW
+
+    await _evaluate(spec, root, conversation_store, _request("What does it cost?"))
+    parent_call = await _evaluate(spec, root, conversation_store, _tool_call(_GUESS))
+    assert parent_call.action == PolicyAction.DENY, (
+        "the child's evidence must not ground the parent's query"
+    )

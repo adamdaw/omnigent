@@ -87,6 +87,8 @@ _QUERY_KEYS: frozenset[str] = frozenset(
     {"query", "q", "search", "search_query", "keyword", "keywords", "term", "task"}
 )
 _URL_KEYS: frozenset[str] = frozenset({"url", "start_url", "source_url"})
+# URLs embedded in free text (user messages, tool results).
+_URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]{}]+", re.IGNORECASE)
 
 Confidence = Literal["high", "medium"]
 _Kind = Literal["currency", "percent", "magnitude", "grouped", "decimal", "integer"]
@@ -122,7 +124,7 @@ _NUMBER_RE = re.compile(
         \s?%
       | \s?(?:percent|per\s?cent)\b
       | \s?(?:thousand|million|billion|trillion)\b
-      | (?:k|K|M|mn|B|bn|tn)\b
+      | (?i:k|m|mn|b|bn|tn)\b
       | \s?(?:USD|EUR|GBP|JPY|INR|CAD|AUD|dollars?|euros?|pounds?)\b
     )?
     """,
@@ -133,6 +135,12 @@ _NUMBER_RE = re.compile(
 # time, path or CVE (``v1.2``, ``1.2.3``, ``2024-05-01``, ``CVE-2024-3094``,
 # ``10:30``, ``gpt-4``, ``item_12``), never a free-standing quantity.
 _GLUE_BEFORE = frozenset("-/:._#@\\")
+# Abbreviated magnitude suffixes accepted WITHOUT a currency marker. Lowercase
+# ``m`` / ``b`` alone are metres / bytes as often as millions / billions, so
+# they count only after an explicit currency (``$1.2b``, ``£5m``), where any
+# letter case is accepted.
+_BARE_ABBREVIATED_SUFFIXES = frozenset({"k", "K", "M", "mn", "B", "bn", "tn"})
+_ABBREVIATED_SUFFIXES = frozenset({"k", "m", "mn", "b", "bn", "tn"})
 _GLUE_AFTER = frozenset("-/:._@\\")
 
 # Words that make a following number a version / protocol / identifier.
@@ -164,6 +172,9 @@ class NumericMention:
     :param kind: Shape of the number, e.g. ``"currency"``.
     :param start: Offset of the match in the scanned text.
     :param end: Offset just past the match in the scanned text.
+    :param abbreviated: Whether a whole number carries a one- to two-letter
+        magnitude suffix and no currency, e.g. ``3M`` -- as often a name
+        (``3M``, the company) as an amount.
     """
 
     text: str
@@ -171,6 +182,7 @@ class NumericMention:
     kind: _Kind
     start: int
     end: int
+    abbreviated: bool = False
 
 
 @dataclass(frozen=True)
@@ -283,6 +295,12 @@ def extract_numbers(text: str) -> list[NumericMention]:
     for match in _NUMBER_RE.finditer(scanned):
         if _is_glued(scanned, match):
             continue
+        suffix = match.group("suffix") or ""
+        has_currency = bool(match.group("prefix"))
+        is_abbreviation = suffix.lower() in _ABBREVIATED_SUFFIXES
+        if is_abbreviation and not has_currency and suffix not in _BARE_ABBREVIATED_SUFFIXES:
+            # ``5m`` / ``2b`` with no currency: unit or identifier, not a magnitude.
+            continue
         kind, scale = _classify(match)
         value = _canonical_value(match.group("number"), scale)
         if value is None:
@@ -294,6 +312,9 @@ def extract_numbers(text: str) -> list[NumericMention]:
                 kind=kind,
                 start=match.start(),
                 end=match.end(),
+                abbreviated=(
+                    is_abbreviation and not has_currency and "." not in match.group("number")
+                ),
             )
         )
     return mentions
@@ -306,8 +327,15 @@ def _provenance_values(text: str) -> list[str]:
     grounds a later ``1.2`` no less than ``1.2`` would, so this pass keeps the
     raw digit runs that :func:`extract_numbers` deliberately skips.
     """
-    values = [mention.value for mention in extract_numbers(text)]
-    for raw in re.findall(r"\d+(?:\.\d+)?", text[:MAX_SCAN_CHARS]):
+    scanned = text[:MAX_SCAN_CHARS]
+    texts = [scanned]
+    # A search-results URL carries its terms percent-encoded; search inputs are
+    # read decoded, so provenance must be too or an exact supplied or retrieved
+    # search URL would be denied as its own guess.
+    for url in _URL_RE.findall(scanned):
+        texts.extend(_decoded_search_terms(url))
+    values = [mention.value for part in texts for mention in extract_numbers(part)]
+    for raw in re.findall(r"\d+(?:\.\d+)?", " ".join(texts)):
         canonical = _canonical_value(raw, Decimal(1))
         if canonical is not None:
             values.append(canonical)
@@ -451,6 +479,8 @@ def find_suspected_guesses(query: str, known_values: Iterable[str]) -> list[Susp
             mention.kind == "grouped" and Decimal(mention.value) < _HIGH_CONFIDENCE_GROUPED_MIN
         ):
             reasons.append("weak_shape")
+        if mention.abbreviated:
+            reasons.append("ambiguous_abbreviation")
         if mention.kind == "percent" and mention.value in _IDIOMATIC_PERCENTS:
             reasons.append("idiomatic")
         if _CONSTRAINT_CONTEXT_RE.search(before[-40:]) or _CONSTRAINT_AFTER_RE.match(
@@ -634,7 +664,11 @@ def search_smuggling_guard(
         result = data.get("result") if isinstance(data, Mapping) else data
         if result is None:
             return None
-        text = result if isinstance(result, str) else json.dumps(result, default=str)
+        text = (
+            result
+            if isinstance(result, str)
+            else json.dumps(result, default=str, ensure_ascii=False)
+        )
         values = _provenance_values(text)
         if not values:
             return None

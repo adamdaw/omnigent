@@ -494,3 +494,75 @@ async def test_spec_construction_defaults_to_observe(
         {},
     )
     assert result.action.value.upper() == expected
+
+
+# ── Review regressions ───────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("symbol", ["$", "£", "€", "¥", "₹"])
+def test_structured_result_grounds_non_ascii_currency(symbol: str) -> None:
+    """A dict result is serialized without ASCII escaping, so ``£1,199`` survives."""
+    conversation = _enforcing()
+    conversation.tool_result("nimble_extract", {"items": [{"price": f"{symbol}1,199"}]})
+    response = conversation.call("web_search", {"query": f"Widget price {symbol}1,199"})
+    assert _verdict(response) == "ALLOW", symbol
+
+
+_SEARCH_URL = "https://www.example.com/search?q=Widget+Pro+price+%241%2C199"
+
+
+def test_user_supplied_search_url_is_allowed() -> None:
+    conversation = _enforcing(f"Please open {_SEARCH_URL} and summarize it.")
+    assert conversation.call("web_read", {"url": _SEARCH_URL}) is None
+
+
+@pytest.mark.parametrize(
+    "output",
+    [f"Related: {_SEARCH_URL}", {"links": [_SEARCH_URL]}],
+    ids=["text", "structured"],
+)
+def test_retrieved_search_url_grounds_its_own_terms(output: object) -> None:
+    conversation = _enforcing()
+    conversation.tool_result("web_search", output)
+    assert conversation.call("web_read", {"url": _SEARCH_URL}) is None
+
+
+def test_search_url_without_provenance_is_still_denied() -> None:
+    assert _verdict(_enforcing().call("web_read", {"url": _SEARCH_URL})) == "DENY"
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["3M company annual report", "3M Littmann stethoscope review", "5B paper size"],
+)
+def test_abbreviated_identifier_is_not_denied(query: str) -> None:
+    conversation = _enforcing("Research adhesive manufacturers for me.")
+    assert _verdict(conversation.call("web_search", {"query": query})) == "ALLOW"
+    [guess] = find_suspected_guesses(query, [])
+    assert guess.confidence == "medium"
+    assert "ambiguous_abbreviation" in guess.reasons
+
+
+@pytest.mark.parametrize(
+    "query",
+    ["Acme revenue $3M", "Acme 2.4M users", "Acme has 3 million users", "Acme revenue £3m"],
+)
+def test_genuine_abbreviated_quantities_are_still_denied(query: str) -> None:
+    conversation = _enforcing("Research adhesive manufacturers for me.")
+    assert _verdict(conversation.call("web_search", {"query": query})) == "DENY", query
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["$1.2B", "$1.2b", "$1.2bn", "$1.2BN", "$1.2 billion", "$1,200,000,000", "US$1.2B"],
+)
+def test_currency_magnitude_spellings_are_equivalent(spelling: str) -> None:
+    [guess] = find_suspected_guesses(f"Acme valuation {spelling}", [])
+    assert (guess.value, guess.kind, guess.confidence) == ("1200000000", "currency", "high")
+    grounded = _enforcing("Was Acme valued at $1.2B?")
+    assert grounded.call("web_search", {"query": f"Acme valuation {spelling}"}) is None
+
+
+@pytest.mark.parametrize("query", ["5m cable", "2b pencil", "8848 m peak"])
+def test_lowercase_bare_suffixes_stay_units(query: str) -> None:
+    assert find_suspected_guesses(query, []) == []

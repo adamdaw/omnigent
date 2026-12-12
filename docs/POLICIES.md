@@ -646,7 +646,13 @@ It does not flag:
 
 Some findings get medium confidence and are reported only: constraints
 (`under $1,000`, `50% off`), quoted exact phrases (`"$5 footlong"`), idioms
-(`100%`), small grouped numbers and bare decimals.
+(`100%`), whole numbers with an abbreviated magnitude and no currency (`3M`,
+which is also a company name), small grouped numbers and bare decimals.
+After a currency marker any suffix case counts (`$1.2B`, `$1.2b`, `$1.2bn`).
+
+Provenance also includes the decoded search terms of search-results URLs in
+the user's message or in tool results, so opening a supplied or retrieved
+search URL is not flagged.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
