@@ -618,6 +618,102 @@ policies:
         - databricks-claude-opus-4-6
 ```
 
+### Research
+
+#### `search_smuggling_guard`
+
+Catches *search smuggling*: the agent guesses an answer and puts the guess
+into its search query, so the evidence it collects is sampled around its own
+guess. `Widget Pro price $1,199` asks the web to confirm a number the agent
+made up; `Widget Pro price` asks the question.
+
+This first version looks only for answer-shaped **numbers**: currency
+amounts, percentages, magnitudes such as `2.4 billion`, grouped numbers such
+as `37,400,000`, and bare decimals. A number counts as a guess when it is in
+neither the user's request nor any tool result seen so far in the
+conversation. Values are compared by amount, so `$2.4B` matches
+`2,400,000,000`. It does not look for guessed names or titles. The check is a
+local heuristic and calls no classifier or external service.
+
+It does not flag:
+
+- values the user supplied, in their message or a text attachment;
+- values that came back from an earlier tool result, so verifying a retrieved
+  number is allowed;
+- versions (`python 3.12`, `v1.2.3`), dates (`2024-05-01`), CVE and other
+  identifiers (`CVE-2024-3094`, `RFC 9110`), HTTP statuses and error codes
+  (`503`), and other plain integers.
+
+Some findings get medium confidence and are reported only: constraints
+(`under $1,000`, `50% off`), quoted exact phrases (`"$5 footlong"`), idioms
+(`100%`), whole numbers with an abbreviated magnitude and no currency (`3M`,
+which is also a company name), small grouped numbers and bare decimals.
+After a currency marker any suffix case counts (`$1.2B`, `$1.2b`, `$1.2bn`).
+
+Provenance also includes the decoded search terms of search-results URLs in
+the user's message or in tool results, so opening a supplied or retrieved
+search URL is not flagged.
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `mode` | string | `"observe"` | `observe` logs findings and always allows. `enforce` denies high-confidence findings. |
+| `tools` | string[] | see below | Tools whose search inputs are checked |
+
+By default it reads these inputs:
+
+- `web_search` and native `WebSearch`: `query`.
+- `web_fetch`: `query`, and the decoded search terms (`q`, `query`, `p`, …)
+  of `url` when that is a search-results URL.
+- `web_read` and native `WebFetch`: the decoded search terms of `url`. Plain
+  page URLs are ignored.
+- `nimble_research`: `task`.
+- `nimble_extract`: the query-like and URL values in `params`.
+
+Declare it without `on:`. It needs the `request`, `tool_call` and
+`tool_result` phases. It is not enabled anywhere by default.
+
+```yaml
+policies:
+  search_guard:
+    type: function
+    handler: omnigent.policies.builtins.research.search_smuggling_guard
+    factory_params:
+      mode: observe   # start here; switch to enforce once findings look right
+```
+
+In **observe** mode, each finding is logged as a structured `WARNING` record
+on the `omnigent.policies.builtins.research` logger, with a `search_smuggling`
+field. It is also added to `session_state["_search_smuggling_guard"]`, which
+keeps the last 20 findings and running `flagged_total` / `denied_total`
+counts. The guard does not report findings through an ALLOW reason, because
+the engine discards it.
+
+In **enforce** mode, a call with a high-confidence finding is denied before
+the tool runs. The agent is told which value was unsupported and is given a
+neutral query to retry with, for example `Widget Pro price`. Until a user
+request has been seen in the conversation, enforce mode reports findings but
+does not deny them, because a user-supplied value cannot be ruled out.
+
+**Scope and limitations.** This guard reduces one common pattern. It does
+not prevent search smuggling in general.
+
+- State and evidence are **per conversation**. A guard declared in an agent
+  spec, or attached to the root session, also applies to sub-agents. A
+  sub-agent keeps its own evidence, though. Its task prompt counts as its
+  user request, so a guess the parent writes into that prompt counts as
+  user-supplied there.
+- It sees only the explicit inputs of the tools listed above. These are
+  **not covered**: provider-hosted search (OpenAI `web_search_preview`, which
+  runs on the provider's servers), HTTP requests made from a shell (`curl`,
+  scripts), text typed into a browser tool, MCP tools that wrap search behind
+  other names or arguments, and the follow-up searches that `web_fetch`'s
+  internal researcher runs through its shell.
+- State is capped at 256 user values, 1,024 evidence values and 20
+  diagnostics, and only the first 200,000 characters of a text are scanned.
+- It fails open. Malformed arguments, unexpected event shapes, corrupt state
+  and internal errors are logged and the call is allowed. It is a quality
+  check for research, not a security control.
+
 ---
 
 ## Writing custom policies
