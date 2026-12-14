@@ -72,7 +72,7 @@ def stub_agy_login_probe(monkeypatch: pytest.MonkeyPatch, *, logged_in: bool = T
         for a machine that has never signed in to agy.
     """
 
-    def _probe(key: str, timeout: float = 0.0) -> bool:
+    def _probe(key: str, timeout: float = harness_install._DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
         if key == GEMINI_FAMILY:
             return logged_in
         return _REAL_HARNESS_CLI_LOGGED_IN(key, timeout=timeout)
