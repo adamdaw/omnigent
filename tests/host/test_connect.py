@@ -125,6 +125,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.runtime.harnesses.paths import HARNESS_TMP_PARENT_ENV_VAR
+from tests._helpers.agy_keyring import stub_agy_keyring_state
 from tests._helpers.polling import poll_until_async
 from tests._helpers.providers import isolate_provider_resolution
 
@@ -171,6 +172,12 @@ def _no_real_zygote(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.runner._zygote import ZYGOTE_ENABLED_ENV_VAR
 
     monkeypatch.setenv(ZYGOTE_ENABLED_ENV_VAR, "0")
+
+
+@pytest.fixture(autouse=True)
+def _agy_keyring_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep busctl off the host loop; report the agy keyring as unreadable, as CI does."""
+    stub_agy_keyring_state(monkeypatch, None)
 
 
 @pytest.fixture(autouse=True)

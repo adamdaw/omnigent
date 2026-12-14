@@ -33,6 +33,7 @@ from omnigent.onboarding.harness_readiness import (
     configured_harness_map,
     harness_is_configured,
 )
+from tests._helpers.agy_keyring import stub_agy_keyring_state
 
 
 @pytest.fixture(autouse=True)
@@ -72,6 +73,9 @@ def _isolate_cli_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         monkeypatch.delenv(var, raising=False)
         monkeypatch.delenv(f"OMNIGENT_{var}", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))  # ~/.databrickscfg, gcloud ADC, …
+    # agy keyring: unreadable, as on a CI runner with no session bus. Stubbing it keeps
+    # busctl from running, and the gate then reports "no login" without spawning agy.
+    stub_agy_keyring_state(monkeypatch, None)
     # OpenCode readiness keys off its provider env vars, including the AWS
     # credential-chain variables that autoload Bedrock.
     import omnigent.onboarding.opencode_auth as _oc

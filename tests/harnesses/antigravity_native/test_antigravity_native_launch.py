@@ -18,7 +18,7 @@ from omnigent.harnesses.antigravity_native.launch import (
     resolve_native_antigravity_launch,
     should_skip_permissions,
 )
-from tests._helpers.agy_keyring import stub_agy_keyring_unlocked
+from tests._helpers.agy_keyring import stub_agy_keyring_unlocked, stub_agy_login_probe
 
 
 @pytest.fixture(autouse=True)
@@ -28,6 +28,7 @@ def isolate_provider_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
         monkeypatch.delenv(key, raising=False)
         monkeypatch.delenv(f"OMNIGENT_{key}", raising=False)
     stub_agy_keyring_unlocked(monkeypatch)
+    stub_agy_login_probe(monkeypatch)
 
 
 _SKIP_FLAG = "--dangerously-skip-permissions"

@@ -9,10 +9,13 @@ from typing import Any
 import pytest
 
 import omnigent.onboarding.gemini_auth as gemini_auth
+import omnigent.onboarding.harness_install as harness_install
+from omnigent.onboarding.provider_config import GEMINI_FAMILY
 from tests._helpers.providers import isolate_provider_resolution
 
-# Captured at import, before any test stubs the seam, so it can be restored.
+# Captured at import, before any test stubs the seams, so they can be restored.
 _REAL_SECRET_SERVICE_LOCKED = gemini_auth._secret_service_locked
+_REAL_HARNESS_CLI_LOGGED_IN = harness_install.harness_cli_logged_in
 
 BUSCTL_LOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b true\n")
 BUSCTL_UNLOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b false\n")
@@ -39,13 +42,42 @@ class AgySpawnRecorder:
         return [argv for argv in self.calls if argv[0] == "busctl"]
 
 
-def stub_agy_keyring_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Report the Linux login keyring as unlocked without running ``busctl``.
+def stub_agy_keyring_state(monkeypatch: pytest.MonkeyPatch, locked: bool | None) -> None:
+    """Report the Linux login keyring state without running ``busctl``.
 
-    Stubs the one seam every agy keyring gate reads, so launch and readiness
-    tests neither depend on nor touch the real keyring.
+    Stubs the one seam every agy keyring gate reads, so tests neither depend on
+    nor touch the real keyring. ``None`` is the "cannot read" verdict, which is
+    what a CI runner with no session bus reports.
+
+    :param locked: ``True`` for locked, ``False`` for unlocked, ``None`` for unknown.
     """
-    monkeypatch.setattr(gemini_auth, "_secret_service_locked", lambda: False)
+    monkeypatch.setattr(gemini_auth, "_secret_service_locked", lambda: locked)
+
+
+def stub_agy_keyring_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report the Linux login keyring as unlocked without running ``busctl``."""
+    stub_agy_keyring_state(monkeypatch, False)
+
+
+def stub_agy_login_probe(monkeypatch: pytest.MonkeyPatch, *, logged_in: bool = True) -> None:
+    """Answer the agy login probe without spawning ``agy models``.
+
+    Replaces :func:`harness_install.harness_cli_logged_in` for the Antigravity
+    family only; every other family keeps the real probe. Without this stub, a
+    cold login cache makes the credential gate run the installed agy on its own,
+    and that touches the real keyring and agy state. :func:`record_agy_keyring_spawns`
+    restores the real probe.
+
+    :param logged_in: The verdict for the Antigravity family, e.g. ``False``
+        for a machine that has never signed in to agy.
+    """
+
+    def _probe(key: str, timeout: float = 0.0) -> bool:
+        if key == GEMINI_FAMILY:
+            return logged_in
+        return _REAL_HARNESS_CLI_LOGGED_IN(key, timeout=timeout)
+
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _probe)
 
 
 def record_agy_keyring_spawns(
@@ -62,7 +94,9 @@ def record_agy_keyring_spawns(
     supported version and a signed-in ``agy models``; ``busctl`` answers with
     the recorder's current outcome, even after :func:`stub_agy_keyring_unlocked`.
     No Gemini key, provider or token file is
-    visible, and the agy version and login probe caches start cold.
+    visible, and the agy version and login probe caches start cold. It restores
+    the real keyring and login-probe seams, which the autouse stubs in the agy
+    modules replace, so the gate runs for real against the recorder.
 
     :param busctl_outcome: The first ``busctl`` outcome, e.g. :data:`BUSCTL_LOCKED`.
     :param signed_in: ``False`` makes ``agy models`` exit 1, i.e. not logged in.
@@ -87,6 +121,7 @@ def record_agy_keyring_spawns(
         lambda name: "/usr/bin/agy" if name == "agy" else None,
     )
     monkeypatch.setattr(gemini_auth, "_secret_service_locked", _REAL_SECRET_SERVICE_LOCKED)
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", _REAL_HARNESS_CLI_LOGGED_IN)
     monkeypatch.setattr(harness_install, "_VERSION_PROBE_CACHE", {})
     monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
     recorder = AgySpawnRecorder(busctl_outcome)
