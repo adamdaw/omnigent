@@ -18,6 +18,7 @@ from omnigent.harnesses.antigravity_native.launch import (
     resolve_native_antigravity_launch,
     should_skip_permissions,
 )
+from tests._helpers.agy_keyring import stub_agy_keyring_unlocked
 
 
 @pytest.fixture(autouse=True)
@@ -26,7 +27,7 @@ def isolate_provider_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     for key in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
         monkeypatch.delenv(f"OMNIGENT_{key}", raising=False)
-    monkeypatch.setattr(_mod, "agy_probe_blocked_reason", lambda: None)
+    stub_agy_keyring_unlocked(monkeypatch)
 
 
 _SKIP_FLAG = "--dangerously-skip-permissions"
@@ -470,7 +471,6 @@ class TestLockedKeyringGate:
     ) -> None:
         """The first gate sees unlocked, the credential gate locked: no agy launch is built."""
         from omnigent.errors import ErrorCode, OmnigentError
-        from omnigent.onboarding import gemini_auth
         from tests._helpers.agy_keyring import (
             BUSCTL_LOCKED,
             BUSCTL_UNLOCKED,
@@ -478,7 +478,6 @@ class TestLockedKeyringGate:
             script_busctl_outcomes,
         )
 
-        monkeypatch.setattr(_mod, "agy_probe_blocked_reason", gemini_auth.agy_probe_blocked_reason)
         recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_UNLOCKED)
         script_busctl_outcomes(monkeypatch, recorder, [BUSCTL_UNLOCKED, BUSCTL_LOCKED])
 

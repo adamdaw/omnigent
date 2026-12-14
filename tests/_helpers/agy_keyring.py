@@ -8,7 +8,11 @@ from typing import Any
 
 import pytest
 
+import omnigent.onboarding.gemini_auth as gemini_auth
 from tests._helpers.providers import isolate_provider_resolution
+
+# Captured at import, before any test stubs the seam, so it can be restored.
+_REAL_SECRET_SERVICE_LOCKED = gemini_auth._secret_service_locked
 
 BUSCTL_LOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b true\n")
 BUSCTL_UNLOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b false\n")
@@ -35,6 +39,15 @@ class AgySpawnRecorder:
         return [argv for argv in self.calls if argv[0] == "busctl"]
 
 
+def stub_agy_keyring_unlocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Report the Linux login keyring as unlocked without running ``busctl``.
+
+    Stubs the one seam every agy keyring gate reads, so launch and readiness
+    tests neither depend on nor touch the real keyring.
+    """
+    monkeypatch.setattr(gemini_auth, "_secret_service_locked", lambda: False)
+
+
 def record_agy_keyring_spawns(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -47,7 +60,8 @@ def record_agy_keyring_spawns(
 
     Nothing real is spawned. ``agy`` resolves to ``/usr/bin/agy``, reports a
     supported version and a signed-in ``agy models``; ``busctl`` answers with
-    the recorder's current outcome. No Gemini key, provider or token file is
+    the recorder's current outcome, even after :func:`stub_agy_keyring_unlocked`.
+    No Gemini key, provider or token file is
     visible, and the agy version and login probe caches start cold.
 
     :param busctl_outcome: The first ``busctl`` outcome, e.g. :data:`BUSCTL_LOCKED`.
@@ -57,7 +71,6 @@ def record_agy_keyring_spawns(
     """
     import sys
 
-    import omnigent.onboarding.gemini_auth as gemini_auth
     import omnigent.onboarding.harness_install as harness_install
 
     isolate_provider_resolution(monkeypatch, tmp_path / "config")
@@ -73,6 +86,7 @@ def record_agy_keyring_spawns(
         "resolve_cli_binary",
         lambda name: "/usr/bin/agy" if name == "agy" else None,
     )
+    monkeypatch.setattr(gemini_auth, "_secret_service_locked", _REAL_SECRET_SERVICE_LOCKED)
     monkeypatch.setattr(harness_install, "_VERSION_PROBE_CACHE", {})
     monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
     recorder = AgySpawnRecorder(busctl_outcome)
