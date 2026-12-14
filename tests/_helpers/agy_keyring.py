@@ -93,3 +93,27 @@ def record_agy_keyring_spawns(
     monkeypatch.setattr(harness_install, "run_isolated", _recording_run)
     monkeypatch.setattr(subprocess, "run", _recording_run)
     return recorder
+
+
+def script_busctl_outcomes(
+    monkeypatch: pytest.MonkeyPatch, recorder: AgySpawnRecorder, outcomes: list[object]
+) -> None:
+    """Answer successive ``busctl`` calls with *outcomes*, then with the last one.
+
+    Call after :func:`record_agy_keyring_spawns`. Each ``busctl`` call gets the
+    next outcome in order, so a test can model a lock state that changes
+    between the gates of one evaluation.
+
+    :param recorder: The recorder from :func:`record_agy_keyring_spawns`.
+    :param outcomes: ``busctl`` outcomes in call order, e.g.
+        ``[BUSCTL_UNLOCKED, BUSCTL_LOCKED]``.
+    """
+    recorded_run = subprocess.run
+    remaining = list(outcomes)
+
+    def _scripted_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "busctl":
+            recorder.busctl_outcome = remaining.pop(0) if len(remaining) > 1 else remaining[0]
+        return recorded_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _scripted_run)

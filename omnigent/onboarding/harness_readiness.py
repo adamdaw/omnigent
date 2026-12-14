@@ -340,7 +340,7 @@ def _agy_keyring_blocks_probes() -> bool:
     """Return whether readiness must not run ``agy`` at all, not even ``--version``.
 
     On Linux, agy run against a locked login keyring gives up on the keyring for
-    an hour (see :func:`~omnigent.onboarding.gemini_auth.agy_keyring_locked_reason`).
+    an hour (see :func:`~omnigent.onboarding.gemini_auth.agy_probe_blocked_reason`).
     A configured Gemini key launches agy without the keyring, as in
     :func:`~omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch`,
     so it skips the check. The verdict is never cached, so readiness recovers on

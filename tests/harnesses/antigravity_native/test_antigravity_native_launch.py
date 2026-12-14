@@ -465,6 +465,33 @@ class TestLockedKeyringGate:
         monkeypatch.setattr(_mod, "agy_probe_blocked_reason", _must_not_check)
         assert resolve_native_antigravity_launch().auth_mode == "api-key"
 
+    def test_lock_seen_only_by_credential_gate_stops_launch(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The first gate sees unlocked, the credential gate locked: no agy launch is built."""
+        from omnigent.errors import ErrorCode, OmnigentError
+        from omnigent.onboarding import gemini_auth
+        from tests._helpers.agy_keyring import (
+            BUSCTL_LOCKED,
+            BUSCTL_UNLOCKED,
+            record_agy_keyring_spawns,
+            script_busctl_outcomes,
+        )
+
+        monkeypatch.setattr(_mod, "agy_probe_blocked_reason", gemini_auth.agy_probe_blocked_reason)
+        recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_UNLOCKED)
+        script_busctl_outcomes(monkeypatch, recorder, [BUSCTL_UNLOCKED, BUSCTL_LOCKED])
+
+        def _must_not_resolve() -> str:
+            raise AssertionError("a keyring block must stop the launch before agy is resolved")
+
+        monkeypatch.setattr(_mod, "agy_binary_path", _must_not_resolve)
+        with pytest.raises(OmnigentError, match="login keyring is locked") as excinfo:
+            build_agy_launch(conversation_id=None, model=None, resume=False)
+        assert excinfo.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+        assert len(recorder.busctl_calls()) == 2
+        assert recorder.agy_calls() == []
+
     def test_unlocked_keyring_launches_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """With the keyring unlocked, subscription launch proceeds as before."""
         monkeypatch.setattr(_mod, "gemini_auth_has_credential", lambda: True)

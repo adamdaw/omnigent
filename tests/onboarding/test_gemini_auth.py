@@ -45,6 +45,9 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     :param tmp_path: pytest's per-test temporary directory fixture.
     :returns: None.
     """
+    from tests._helpers.providers import isolate_provider_resolution
+
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     home = tmp_path / "gemini-home"
     monkeypatch.setattr(
@@ -452,7 +455,7 @@ def test_unreadable_keyring_on_linux_skips_agy_probe(
 
     with caplog.at_level("WARNING", logger=ga.__name__):
         assert ga.gemini_login_detected() is False
-    assert ga.agy_keyring_locked_reason() == ga.AGY_KEYRING_UNREADABLE_REASON
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_UNREADABLE_REASON
     busctl.assert_called()
     run.assert_not_called()
     assert any("Could not read whether" in record.message for record in caplog.records)
@@ -492,7 +495,7 @@ def test_non_linux_does_not_check_secret_service(
     run = _real_agy_probe(monkeypatch)
 
     assert ga.gemini_login_detected() is True
-    assert ga.agy_keyring_locked_reason() is None
+    assert ga.agy_probe_blocked_reason() is None
     run.assert_called_once()
     check.assert_not_called()
 
@@ -511,19 +514,19 @@ def test_token_file_bypasses_locked_keyring(
     monkeypatch.setattr(ga, "_secret_service_locked", check)
 
     assert ga.gemini_login_detected() is True
-    assert ga.agy_keyring_locked_reason() is None
+    assert ga.agy_probe_blocked_reason() is None
     check.assert_not_called()
 
 
-def test_agy_keyring_locked_reason_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_agy_probe_blocked_reason_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     """With no API key or token file, the reason tracks the live lock state."""
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(ga, "_secret_service_locked", lambda: True)
-    assert ga.agy_keyring_locked_reason() == ga.AGY_KEYRING_LOCKED_REASON
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_LOCKED_REASON
     monkeypatch.setattr(ga, "_secret_service_locked", lambda: None)
-    assert ga.agy_keyring_locked_reason() == ga.AGY_KEYRING_UNREADABLE_REASON
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_UNREADABLE_REASON
     monkeypatch.setattr(ga, "_secret_service_locked", lambda: False)
-    assert ga.agy_keyring_locked_reason() is None
+    assert ga.agy_probe_blocked_reason() is None
 
 
 def test_api_key_bypasses_locked_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -531,7 +534,7 @@ def test_api_key_bypasses_locked_keyring(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
     monkeypatch.setattr(ga, "_secret_service_locked", lambda: True)
-    assert ga.agy_keyring_locked_reason() is None
+    assert ga.agy_probe_blocked_reason() is None
 
 
 def _linux_keyring_for_scope(
@@ -583,3 +586,41 @@ def test_keyring_block_marker_does_not_leak(
     with ga.agy_keyring_block_scope() as second:
         assert second == []
     assert second == []
+
+
+def _callers_by_name(names: set[str]) -> dict[str, set[str]]:
+    """Map each name in *names* to the qualified functions in ``omnigent`` that reference it."""
+    import ast
+
+    import omnigent
+
+    package_root = Path(omnigent.__file__).parent
+    callers: dict[str, set[str]] = {name: set() for name in names}
+    for source_path in package_root.rglob("*.py"):
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        module = source_path.relative_to(package_root).with_suffix("").as_posix()
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in ast.walk(function):
+                name = node.id if isinstance(node, ast.Name) else getattr(node, "attr", None)
+                if name in callers:
+                    callers[name].add(f"{module}:{function.name}")
+    return callers
+
+
+def test_keyring_lock_check_has_one_entry_point() -> None:
+    """Every keyring gate goes through ``agy_probe_blocked_reason``, which records the block.
+
+    A direct call to the lock check would return a block that no
+    :func:`agy_keyring_block_scope` sees, so a keyring-caused miss could be
+    cached or a launch could continue.
+    """
+    callers = _callers_by_name(
+        {"_linux_keyring_locked_reason", "_secret_service_locked", "_SECRET_SERVICE_LOCKED_ARGV"}
+    )
+    assert callers == {
+        "_linux_keyring_locked_reason": {"onboarding/gemini_auth:agy_probe_blocked_reason"},
+        "_secret_service_locked": {"onboarding/gemini_auth:_linux_keyring_locked_reason"},
+        "_SECRET_SERVICE_LOCKED_ARGV": {"onboarding/gemini_auth:_secret_service_locked"},
+    }

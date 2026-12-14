@@ -2199,6 +2199,40 @@ def test_quick_probe_rechecks_agy_after_unlock_when_only_version_probe_saw_lock(
         connect_mod._invalidate_quick_probe_cache()
 
 
+def test_quick_probe_rechecks_agy_after_unlock_when_only_login_gate_saw_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The initial and ``--version`` gates see unlocked; the credential gate sees locked.
+
+    The verdict is False with no ``agy models`` spawn and is not cached, so the
+    next quick probe after the unlock sees agy as ready.
+    """
+    from omnigent.host import connect as connect_mod
+    from tests._helpers.agy_keyring import (
+        BUSCTL_LOCKED,
+        BUSCTL_UNLOCKED,
+        record_agy_keyring_spawns,
+        script_busctl_outcomes,
+    )
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_UNLOCKED)
+    # busctl calls: initial gate, --version gate, credential gate (locked), then unlocked.
+    script_busctl_outcomes(
+        monkeypatch, recorder, [BUSCTL_UNLOCKED, BUSCTL_UNLOCKED, BUSCTL_LOCKED, BUSCTL_UNLOCKED]
+    )
+    previous: dict[str, bool] = {"antigravity-native": False}
+    connect_mod._invalidate_quick_probe_cache()
+    try:
+        assert connect_mod._unavailable_harness_became_ready(previous) is False
+        assert recorder.agy_calls() == [["/usr/bin/agy", "--version"]]
+        assert len(recorder.busctl_calls()) == 3
+
+        assert connect_mod._unavailable_harness_became_ready(previous) is True
+        assert ["/usr/bin/agy", "models"] in recorder.agy_calls()
+    finally:
+        connect_mod._invalidate_quick_probe_cache()
+
+
 def test_logged_out_unlocked_keyring_caches_the_miss_as_base(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

@@ -199,24 +199,6 @@ def _linux_keyring_locked_reason() -> str | None:
     return AGY_KEYRING_LOCKED_REASON if locked else AGY_KEYRING_UNREADABLE_REASON
 
 
-def agy_keyring_locked_reason() -> str | None:
-    """Return why an automatic agy launch must wait for the keyring, or ``None``.
-
-    An API key or a token file makes the keyring irrelevant, so those return
-    ``None`` without checking it. Never cached: each call re-reads the lock state.
-
-    :returns: :data:`AGY_KEYRING_LOCKED_REASON` or
-        :data:`AGY_KEYRING_UNREADABLE_REASON` when agy would depend on a locked
-        or unreadable Linux keyring; ``None`` when launching is safe.
-    """
-    api_key = os.environ.get(_GEMINI_API_KEY_ENV)
-    if api_key is not None and api_key.strip():
-        return None
-    if any(_file_carries_token(path) for path in GEMINI_OAUTH_CRED_PATHS):
-        return None
-    return _linux_keyring_locked_reason()
-
-
 # The keyring blocks recorded by the evaluation running in this context, or
 # ``None`` outside an :func:`agy_keyring_block_scope`. See that function.
 _KEYRING_BLOCKS: ContextVar[list[str] | None] = ContextVar("agy_keyring_blocks", default=None)
@@ -247,11 +229,14 @@ def agy_keyring_block_scope() -> Iterator[list[str]]:
 def agy_probe_blocked_reason() -> str | None:
     """Return why no automatic ``agy`` probe may run now, or ``None``.
 
-    Like :func:`agy_keyring_locked_reason`, but a configured Gemini key also
-    skips the check: agy then launches without the keyring, as in
-    :func:`~omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch`.
-    Never cached. A blocking reason is also recorded in the enclosing
-    :func:`agy_keyring_block_scope`, if there is one.
+    This is the only caller of :func:`_linux_keyring_locked_reason`, so every
+    keyring gate goes through it and every block is recorded. A configured
+    Gemini key, an ambient ``GEMINI_API_KEY`` or a token file makes the
+    keyring irrelevant: agy then launches without it, as in
+    :func:`~omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch`,
+    so those return ``None`` without checking it. Never cached: each call
+    re-reads the lock state. A blocking reason is also recorded in the
+    enclosing :func:`agy_keyring_block_scope`, if there is one.
 
     :returns: :data:`AGY_KEYRING_LOCKED_REASON` or
         :data:`AGY_KEYRING_UNREADABLE_REASON` when agy would depend on a locked
@@ -265,7 +250,12 @@ def agy_probe_blocked_reason() -> str | None:
             return None
     except (OmnigentError, OSError, ValueError):
         pass
-    reason = agy_keyring_locked_reason()
+    api_key = os.environ.get(_GEMINI_API_KEY_ENV)
+    if api_key is not None and api_key.strip():
+        return None
+    if any(_file_carries_token(path) for path in GEMINI_OAUTH_CRED_PATHS):
+        return None
+    reason = _linux_keyring_locked_reason()
     if reason is not None:
         blocks = _KEYRING_BLOCKS.get()
         if blocks is not None:
@@ -309,7 +299,7 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
         return True
     if creds_path is not None:
         return False
-    locked_reason = _linux_keyring_locked_reason()
+    locked_reason = agy_probe_blocked_reason()
     if locked_reason is not None:
         _logger.warning("Skipping the agy login probe: %s", locked_reason)
         return False
