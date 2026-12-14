@@ -21,7 +21,7 @@ from omnigent.inner import _proc
 from omnigent.onboarding import harness_install as hi
 from omnigent.onboarding.gemini_auth import _secret_service_locked
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
-from tests._helpers.agy_keyring import BUSCTL_LOCKED, record_agy_keyring_spawns
+from tests._helpers.agy_keyring import BUSCTL_LOCKED, BUSCTL_UNLOCKED, record_agy_keyring_spawns
 from tests._helpers.polling import poll_until
 
 # Captured before the autouse fixture forbids Popen, for the tests that need a
@@ -647,6 +647,37 @@ def test_missing_agy_keeps_install_diagnosis_while_keyring_is_locked(
     assert hi.missing_harness_cli("antigravity-native") == hi.harness_install_spec(GEMINI_FAMILY)
     assert "antigravity.google/cli/install.sh" in hi.harness_setup_hint("antigravity-native")
     assert recorder.calls == []
+
+
+def test_menu_login_status_runs_no_agy_past_a_cached_version_while_keyring_is_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The setup menu's installed-and-signed-in check spawns no agy while locked.
+
+    A cached --version reports agy installed without a probe; the login status
+    (`agy models`) must still be gated, and the blocked miss must not be cached.
+    """
+    import time
+
+    import omnigent.onboarding.gemini_auth as gemini_auth
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    monkeypatch.setattr(gemini_auth, "_secret_service_locked", _REAL_SECRET_SERVICE_LOCKED)
+    signature = ("/usr/bin/agy", 1, 1)
+    monkeypatch.setattr(hi, "_binary_signature", lambda _binary: signature)
+    hi._VERSION_PROBE_CACHE[signature] = ("9.9.9", time.monotonic() + 60.0)
+
+    installed = hi.harness_cli_installed(GEMINI_FAMILY)
+    signed_in = installed and hi.harness_cli_logged_in(GEMINI_FAMILY)
+
+    assert installed is True
+    assert signed_in is False
+    assert recorder.agy_calls() == []
+    assert recorder.busctl_calls()
+
+    recorder.busctl_outcome = BUSCTL_UNLOCKED
+    assert hi.harness_cli_logged_in(GEMINI_FAMILY) is True
+    assert recorder.agy_calls() == [["/usr/bin/agy", "models"]]
 
 
 def test_install_command_rejects_non_npm_harness() -> None:

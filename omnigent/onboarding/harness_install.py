@@ -1455,7 +1455,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
         the readiness path where a hung CLI must not stall the refresh.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
-        process failed to spawn, or the CLI reports no login.
+        process failed to spawn, the CLI reports no login, or a locked login
+        keyring blocks ``agy`` (uncached, so it re-probes after unlock).
     """
     spec = harness_install_spec(key)
     if spec is None or spec.status_args is None:
@@ -1477,6 +1478,11 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
+    # Menu status rows reach `agy models` past a cached --version; gate it too.
+    blocked_reason = _agy_keyring_block_reason(spec)
+    if blocked_reason is not None:
+        _logger.warning("Skipping %s login status: %s", spec.binary, blocked_reason)
+        return False
     try:
         result = run_isolated(
             [binary, *spec.status_args],
