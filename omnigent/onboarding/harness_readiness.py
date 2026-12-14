@@ -36,6 +36,7 @@ from pathlib import Path
 
 import omnigent.onboarding.kimi_auth as _kimi_auth
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+from omnigent.errors import OmnigentError
 from omnigent.harness_aliases import HARNESS_ALIASES, NATIVE_HARNESSES, canonicalize_harness
 from omnigent.harness_availability import (
     CODEX_CANONICAL_HARNESSES,
@@ -321,6 +322,8 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # version skew).
         return True
     install_key = _install_key(canonical)
+    if install_key == GEMINI_FAMILY and _agy_keyring_blocks_probes():
+        return False
     availability = _installer_only_availability(install_key)
     # Families that authenticate via file-based credentials (not a CLI login
     # command) require both the binary AND a stored credential. The ``agy`` CLI
@@ -332,6 +335,33 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
     if credential_check is not None and not credential_check():
         return False
     return availability
+
+
+def _agy_keyring_blocks_probes() -> bool:
+    """Return whether readiness must not run ``agy`` at all, not even ``--version``.
+
+    On Linux, agy run against a locked login keyring gives up on the keyring for
+    an hour (see :func:`~omnigent.onboarding.gemini_auth.agy_keyring_locked_reason`).
+    A configured Gemini key launches agy without the keyring, as in
+    :func:`~omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch`,
+    so it skips the check. The verdict is never cached, so readiness recovers on
+    the first refresh after the keyring is unlocked.
+
+    :returns: ``True`` when agy would depend on a locked or unreadable keyring.
+    """
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+    from omnigent.onboarding.gemini_auth import agy_keyring_locked_reason
+
+    try:
+        if resolve_antigravity_credentials() is not None:
+            return False
+    except (OmnigentError, OSError, ValueError):
+        pass
+    reason = agy_keyring_locked_reason()
+    if reason is None:
+        return False
+    _logger.warning("Skipping agy readiness probes: %s", reason)
+    return True
 
 
 # Native CLI harnesses that authenticate via their own login command and can

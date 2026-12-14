@@ -98,8 +98,15 @@ _SECRET_SERVICE_CHECK_TIMEOUT_S = 3.0
 # agy run against a locked keyring times out and stops using the keyring for an
 # hour, so Linux launches wait until the collection is known to be unlocked.
 AGY_KEYRING_LOCKED_REASON = (
-    "The login keyring is locked (or its lock state could not be read), so agy "
-    "was not started. Unlock the login keyring, then agy will be detected."
+    "The login keyring is locked, so agy was not started. "
+    "Unlock the login keyring, then agy will be detected."
+)
+# Unlocking does not help here: the lock state itself is unknown.
+AGY_KEYRING_UNREADABLE_REASON = (
+    "Could not read whether the login keyring is locked (busctl is missing, the "
+    "user session bus is unreachable, or no Secret Service answered), so agy was "
+    "not started. Make busctl and the user session bus available to Omnigent, or "
+    "configure a Gemini API key."
 )
 
 
@@ -151,11 +158,12 @@ def _parse_busctl_locked(output: str) -> bool | None:
     return parts[1] == "true"
 
 
-def _secret_service_unlocked() -> bool:
-    """Return whether the Secret Service default collection is known to be unlocked.
+def _secret_service_locked() -> bool | None:
+    """Return whether the Secret Service default collection is locked.
 
-    :returns: ``True`` only when busctl reports ``Locked`` as ``b false``; any
-        error, timeout, or unexpected output reads as ``False``.
+    :returns: ``True`` when busctl reports ``Locked`` as ``b true``, ``False``
+        for ``b false``, and ``None`` when the state is unknown: busctl is
+        missing, times out, exits non-zero, or prints anything else.
     """
     try:
         result = subprocess.run(
@@ -167,19 +175,25 @@ def _secret_service_unlocked() -> bool:
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0 and _parse_busctl_locked(result.stdout) is False
+        return None
+    if result.returncode != 0:
+        return None
+    return _parse_busctl_locked(result.stdout)
 
 
 def _linux_keyring_locked_reason() -> str | None:
     """Return why agy must not be launched on this platform, or ``None``.
 
     :returns: :data:`AGY_KEYRING_LOCKED_REASON` on Linux when the default
-        keyring collection is not known to be unlocked; ``None`` otherwise.
+        keyring collection is locked, :data:`AGY_KEYRING_UNREADABLE_REASON`
+        when its lock state cannot be read, and ``None`` otherwise.
     """
-    if not sys.platform.startswith("linux") or _secret_service_unlocked():
+    if not sys.platform.startswith("linux"):
         return None
-    return AGY_KEYRING_LOCKED_REASON
+    locked = _secret_service_locked()
+    if locked is False:
+        return None
+    return AGY_KEYRING_LOCKED_REASON if locked else AGY_KEYRING_UNREADABLE_REASON
 
 
 def agy_keyring_locked_reason() -> str | None:
@@ -188,8 +202,9 @@ def agy_keyring_locked_reason() -> str | None:
     An API key or a token file makes the keyring irrelevant, so those return
     ``None`` without checking it. Never cached: each call re-reads the lock state.
 
-    :returns: :data:`AGY_KEYRING_LOCKED_REASON` when agy would depend on a
-        locked or unreadable Linux keyring; ``None`` when launching is safe.
+    :returns: :data:`AGY_KEYRING_LOCKED_REASON` or
+        :data:`AGY_KEYRING_UNREADABLE_REASON` when agy would depend on a locked
+        or unreadable Linux keyring; ``None`` when launching is safe.
     """
     api_key = os.environ.get(_GEMINI_API_KEY_ENV)
     if api_key is not None and api_key.strip():
