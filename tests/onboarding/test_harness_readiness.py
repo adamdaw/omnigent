@@ -175,6 +175,8 @@ def _all_clis_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     # in the picker map. Treat them as logged in when the test just needs
     # "binary present".
     monkeypatch.setattr(hi, "harness_cli_logged_in", lambda _key, **_kw: True)
+    # Keep agy readiness about binary presence, not this machine's keyring state.
+    monkeypatch.setattr("omnigent.onboarding.gemini_auth._secret_service_unlocked", lambda: True)
 
 
 def _no_clis_installed(monkeypatch: pytest.MonkeyPatch) -> None:

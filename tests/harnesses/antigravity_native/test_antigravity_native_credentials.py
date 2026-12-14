@@ -34,6 +34,9 @@ def isolated_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.launch.gemini_auth_has_credential", lambda: False
     )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.agy_keyring_locked_reason", lambda: None
+    )
 
 
 def save_provider(tmp_path: Path, *, ref: str = "keychain:gateway") -> None:

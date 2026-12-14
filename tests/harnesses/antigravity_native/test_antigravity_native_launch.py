@@ -26,6 +26,7 @@ def isolate_provider_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     for key in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
         monkeypatch.delenv(f"OMNIGENT_{key}", raising=False)
+    monkeypatch.setattr(_mod, "agy_keyring_locked_reason", lambda: None)
 
 
 _SKIP_FLAG = "--dangerously-skip-permissions"
@@ -413,3 +414,58 @@ class TestShouldSkipPermissions:
     def test_none_mode_headless_true(self) -> None:
         """``None`` mode + headless skips (headless wins regardless of mode)."""
         assert should_skip_permissions(permission_mode=None, headless=True) is True
+
+
+# ---------------------------------------------------------------------------
+# Locked login keyring
+# ---------------------------------------------------------------------------
+
+
+class TestLockedKeyringGate:
+    """Session launch refuses to start agy against a locked Linux keyring."""
+
+    _REASON = "login keyring is locked"
+
+    def test_resolve_raises_without_probing(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A locked keyring fails with a clear setup error before any agy probe."""
+        from omnigent.errors import ErrorCode, OmnigentError
+
+        monkeypatch.setattr(_mod, "agy_keyring_locked_reason", lambda: self._REASON)
+
+        def _must_not_probe() -> bool:
+            raise AssertionError("locked keyring must not probe agy")
+
+        monkeypatch.setattr(_mod, "gemini_auth_has_credential", _must_not_probe)
+        with pytest.raises(OmnigentError, match=self._REASON) as excinfo:
+            resolve_native_antigravity_launch()
+        assert excinfo.value.code == ErrorCode.HARNESS_NOT_CONFIGURED
+
+    def test_build_launch_raises_before_resolving_binary(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """No agy argv is built while the keyring is locked."""
+        from omnigent.errors import OmnigentError
+
+        monkeypatch.setattr(_mod, "agy_keyring_locked_reason", lambda: self._REASON)
+
+        def _must_not_resolve() -> str:
+            raise AssertionError("locked keyring must not build an agy launch")
+
+        monkeypatch.setattr(_mod, "agy_binary_path", _must_not_resolve)
+        with pytest.raises(OmnigentError, match=self._REASON):
+            build_agy_launch(conversation_id=None, model=None, resume=False)
+
+    def test_api_key_launch_skips_keyring_gate(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A configured Gemini API key launches without consulting the keyring."""
+        monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+
+        def _must_not_check() -> str:
+            raise AssertionError("API-key launch must not check the keyring")
+
+        monkeypatch.setattr(_mod, "agy_keyring_locked_reason", _must_not_check)
+        assert resolve_native_antigravity_launch().auth_mode == "api-key"
+
+    def test_unlocked_keyring_launches_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """With the keyring unlocked, subscription launch proceeds as before."""
+        monkeypatch.setattr(_mod, "gemini_auth_has_credential", lambda: True)
+        assert resolve_native_antigravity_launch().auth_mode == "subscription"
