@@ -2081,6 +2081,37 @@ def test_quick_probe_cache_survives_configured_flip_within_ttl(
         connect_mod._invalidate_quick_probe_cache()
 
 
+def test_quick_probe_rechecks_keyring_locked_agy_after_unlock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A keyring-caused miss is not cached: the first quick probe after unlock sees agy.
+
+    While the login keyring is locked no agy process runs at all; unlocking
+    changes no binary, so a cached miss would hide it for the whole TTL.
+    """
+    from omnigent.host import connect as connect_mod
+    from tests._helpers.agy_keyring import (
+        BUSCTL_LOCKED,
+        BUSCTL_UNLOCKED,
+        record_agy_keyring_spawns,
+    )
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    previous: dict[str, bool] = {"antigravity-native": False}
+    connect_mod._invalidate_quick_probe_cache()
+    try:
+        assert connect_mod._unavailable_harness_became_ready(previous) is False
+        assert connect_mod._unavailable_harness_became_ready(previous) is False
+        assert recorder.agy_calls() == []
+        assert recorder.busctl_calls()
+
+        recorder.busctl_outcome = BUSCTL_UNLOCKED
+        assert connect_mod._unavailable_harness_became_ready(previous) is True
+        assert ["/usr/bin/agy", "--version"] in recorder.agy_calls()
+    finally:
+        connect_mod._invalidate_quick_probe_cache()
+
+
 def _write_fake_tmux(directory: Path, version_line: str) -> None:
     """Write an executable ``tmux`` that answers ``tmux -V`` with *version_line*."""
     directory.mkdir(parents=True, exist_ok=True)

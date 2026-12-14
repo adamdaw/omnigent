@@ -214,6 +214,29 @@ def agy_keyring_locked_reason() -> str | None:
     return _linux_keyring_locked_reason()
 
 
+def agy_probe_blocked_reason() -> str | None:
+    """Return why no automatic ``agy`` probe may run now, or ``None``.
+
+    Like :func:`agy_keyring_locked_reason`, but a configured Gemini key also
+    skips the check: agy then launches without the keyring, as in
+    :func:`~omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch`.
+    Never cached.
+
+    :returns: :data:`AGY_KEYRING_LOCKED_REASON` or
+        :data:`AGY_KEYRING_UNREADABLE_REASON` when agy would depend on a locked
+        or unreadable Linux keyring; ``None`` when running agy is safe.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+
+    try:
+        if resolve_antigravity_credentials() is not None:
+            return None
+    except (OmnigentError, OSError, ValueError):
+        pass
+    return agy_keyring_locked_reason()
+
+
 def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     """Return whether ``agy`` has a usable API key or OAuth login.
 

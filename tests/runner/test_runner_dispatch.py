@@ -79,6 +79,7 @@ from omnigent.inner.executor import (
 from omnigent.inner.executor import (
     TurnComplete as _RecoveryTurnComplete,
 )
+from omnigent.onboarding.harness_install import missing_harness_cli as _REAL_MISSING_HARNESS_CLI
 from omnigent.runner import create_runner_app, sign_in_watch, subagent_work
 from omnigent.runner.app import (
     _RUNNER_TURN_CONTEXT_DESYNC_CODE,
@@ -5019,6 +5020,71 @@ async def test_sys_session_send_blocks_fresh_dispatch_when_harness_cli_missing(
     # No child was created — the guard returned before the create POST. A
     # nonzero count would mean we spawned a worker doomed to fail at boot.
     assert create_posts == 0
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_preflight_runs_no_agy_while_keyring_is_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The dispatch CLI preflight never runs ``agy --version`` against a locked keyring.
+
+    The installed agy is let through unprobed rather than reported missing or
+    outdated; the child's launch reports the locked keyring instead.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :param tmp_path: Isolated config and token-file directory.
+    """
+    from omnigent.onboarding import harness_install
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.tool_dispatch import execute_tool
+    from tests._helpers.agy_keyring import BUSCTL_LOCKED, record_agy_keyring_spawns
+
+    # Undo the autouse "all CLIs present" stub so the real preflight runs.
+    monkeypatch.setattr(harness_install, "missing_harness_cli", _REAL_MISSING_HARNESS_CLI)
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    monkeypatch.setattr(runner_app, "get_session_agent_id", lambda _sid: "ag_parent")
+    monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
+    session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    create_posts = 0
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        """Serve fresh-create child lookup, create, and message POSTs."""
+        nonlocal create_posts
+        if (
+            request.method == "GET"
+            and request.url.path == "/v1/sessions/conv_parent_agy/child_sessions"
+        ):
+            return httpx.Response(200, json={"data": []})
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            create_posts += 1
+            return httpx.Response(201, json={"id": "conv_child_agy"})
+        if request.method == "POST" and request.url.path == "/v1/sessions/conv_child_agy/events":
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(404, json={"error": str(request.url)})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler),
+        base_url="http://server",
+    ) as server_client:
+        try:
+            output = await execute_tool(
+                tool_name="sys_session_send",
+                arguments=json.dumps(
+                    {"agent": "worker", "title": "review", "args": {"input": "review it"}}
+                ),
+                server_client=server_client,
+                conversation_id="conv_parent_agy",
+                agent_spec=cast(AgentSpec, _spec_with_subagent_harness("antigravity-native")),
+                session_inbox=session_inbox,
+            )
+        finally:
+            subagent_work.unregister_subagent_work("conv_child_agy")
+            subagent_work._session_inboxes_ref.pop("conv_parent_agy", None)
+
+    assert recorder.agy_calls() == []
+    assert recorder.busctl_calls()
+    assert "missing or outdated" not in output
+    assert create_posts == 1
 
 
 @pytest.mark.asyncio

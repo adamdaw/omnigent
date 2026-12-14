@@ -709,6 +709,8 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
 
     A present binary whose ``--version`` probe times out is let through: the
     probe is inconclusive, and the harness's own boot reports any real failure.
+    A present ``agy`` blocked by a locked login keyring is let through unprobed
+    for the same reason; its launch reports the keyring.
 
     :param harness: An executor harness identifier, e.g. ``"pi"`` or
         ``"claude-native"``.
@@ -726,6 +728,15 @@ def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessIn
     install_key = _all_harness_name_to_key().get(harness)
     if install_key is None:
         return spec
+    # A present agy blocked by the keyring is unverified, not missing: let it
+    # through like a timed-out probe; its launch reports the keyring reason.
+    if spec.binary == "agy" and harness_cli_binary(install_key) is not None:
+        keyring_reason = _agy_keyring_block_reason(spec)
+        if keyring_reason is not None:
+            _logger.warning(
+                "Letting %r through the CLI preflight unverified: %s", harness, keyring_reason
+            )
+            return None
     try:
         probe_timeout = _DEFAULT_CLI_PROBE_TIMEOUT_S if timeout is None else timeout
         if harness_cli_installed(install_key, probe_timeout, raise_on_timeout=True):
@@ -776,6 +787,10 @@ def harness_setup_hint(harness: str | None) -> str:
                 )
         except (OSError, ValueError):
             pass
+        if resolve_cli_binary(spec.binary) is not None:
+            keyring_reason = _agy_keyring_block_reason(spec)
+            if keyring_reason is not None:
+                return keyring_reason
     if spec is not None and spec.package is None and spec.install_hint:
         login = ""
         if spec.login_args:
@@ -1066,6 +1081,24 @@ def _version_range_str(spec: HarnessInstallSpec) -> str | None:
     return f">={spec.min_version}, <{spec.max_version_exclusive}"
 
 
+def _agy_keyring_block_reason(spec: HarnessInstallSpec) -> str | None:
+    """Return why *spec*'s CLI must not be run now, or ``None``.
+
+    Only ``agy`` is gated: run against a locked Linux login keyring it stops
+    using the keyring for an hour (see
+    :func:`~omnigent.onboarding.gemini_auth.agy_probe_blocked_reason`).
+
+    :param spec: The install spec whose ``binary`` is about to be run.
+    :returns: The keyring reason for ``agy`` while it is blocked; ``None``
+        otherwise, and always for other CLIs.
+    """
+    if spec.binary != "agy":
+        return None
+    from omnigent.onboarding.gemini_auth import agy_probe_blocked_reason
+
+    return agy_probe_blocked_reason()
+
+
 def _harness_cli_version_string(
     spec: HarnessInstallSpec,
     binary: str,
@@ -1096,6 +1129,11 @@ def _harness_cli_version_string(
             cached = _VERSION_PROBE_CACHE.get(sig)
         if cached is not None and time.monotonic() < cached[1]:
             return cached[0]
+    # Every caller's agy --version funnels through here; don't meet a locked keyring.
+    blocked_reason = _agy_keyring_block_reason(spec)
+    if blocked_reason is not None:
+        _logger.warning("Skipping %s --version: %s", spec.binary, blocked_reason)
+        return None
     try:
         completed = run_isolated(
             [binary, "--version"],

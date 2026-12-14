@@ -1,0 +1,85 @@
+"""Record every subprocess an agy readiness or launch check would spawn."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests._helpers.providers import isolate_provider_resolution
+
+BUSCTL_LOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b true\n")
+BUSCTL_UNLOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b false\n")
+
+
+class AgySpawnRecorder:
+    """Every recorded argv, plus the outcome the next ``busctl`` call gets.
+
+    :ivar calls: Argv of each recorded subprocess, in call order.
+    :ivar busctl_outcome: A :class:`subprocess.CompletedProcess` to return, or an
+        exception to raise; set it between calls to model an unlock.
+    """
+
+    def __init__(self, busctl_outcome: object) -> None:
+        self.calls: list[list[str]] = []
+        self.busctl_outcome = busctl_outcome
+
+    def agy_calls(self) -> list[list[str]]:
+        """Return the recorded calls that executed the agy binary."""
+        return [argv for argv in self.calls if Path(argv[0]).name == "agy"]
+
+    def busctl_calls(self) -> list[list[str]]:
+        """Return the recorded ``busctl`` calls."""
+        return [argv for argv in self.calls if argv[0] == "busctl"]
+
+
+def record_agy_keyring_spawns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, busctl_outcome: object
+) -> AgySpawnRecorder:
+    """Run the real agy keyring gate on Linux with every subprocess recorded.
+
+    Nothing real is spawned. ``agy`` resolves to ``/usr/bin/agy``, reports a
+    supported version and a signed-in ``agy models``; ``busctl`` answers with
+    the recorder's current outcome. No Gemini key, provider or token file is
+    visible, and the agy version and login probe caches start cold.
+
+    :param busctl_outcome: The first ``busctl`` outcome, e.g. :data:`BUSCTL_LOCKED`.
+    :returns: The recorder; assert on its calls.
+    """
+    import sys
+
+    import omnigent.onboarding.gemini_auth as gemini_auth
+    import omnigent.onboarding.harness_install as harness_install
+
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        gemini_auth,
+        "GEMINI_OAUTH_CRED_PATHS",
+        (tmp_path / "oauth_creds.json", tmp_path / "agy-token"),
+    )
+    monkeypatch.setattr(
+        harness_install,
+        "resolve_cli_binary",
+        lambda name: "/usr/bin/agy" if name == "agy" else None,
+    )
+    monkeypatch.setattr(harness_install, "_VERSION_PROBE_CACHE", {})
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
+    recorder = AgySpawnRecorder(busctl_outcome)
+
+    def _recording_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        argv = list(argv)
+        recorder.calls.append(argv)
+        if argv[0] == "busctl":
+            if isinstance(recorder.busctl_outcome, BaseException):
+                raise recorder.busctl_outcome
+            return recorder.busctl_outcome  # type: ignore[return-value]
+        stdout = "agy 9.9.9\n" if argv[1:] == ["--version"] else ""
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(harness_install, "run_isolated", _recording_run)
+    monkeypatch.setattr(subprocess, "run", _recording_run)
+    return recorder

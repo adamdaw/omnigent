@@ -187,6 +187,7 @@ from omnigent.onboarding.harness_login import (
 )
 from omnigent.onboarding.harness_readiness import (
     configured_harness_map,
+    harness_blocked_by_agy_keyring,
     harness_is_configured,
 )
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, OPENAI_FAMILY
@@ -344,6 +345,9 @@ def _harness_now_configured(harness: str) -> bool:
     if stamp is not None and now - stamp < HARNESS_READINESS_QUICK_PROBE_CACHE_TTL_S:
         return _quick_probe_cached[harness]
     verdict = harness_is_configured(harness)
+    if not verdict and harness_blocked_by_agy_keyring(harness):
+        # Unlocking the keyring changes no binary; re-check on the next quick probe.
+        return verdict
     _quick_probe_cache[harness] = now
     _quick_probe_cached[harness] = verdict
     return verdict

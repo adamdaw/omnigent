@@ -36,7 +36,6 @@ from pathlib import Path
 
 import omnigent.onboarding.kimi_auth as _kimi_auth
 from omnigent._platform import IS_WINDOWS, resolve_cli_binary
-from omnigent.errors import OmnigentError
 from omnigent.harness_aliases import HARNESS_ALIASES, NATIVE_HARNESSES, canonicalize_harness
 from omnigent.harness_availability import (
     CODEX_CANONICAL_HARNESSES,
@@ -349,19 +348,28 @@ def _agy_keyring_blocks_probes() -> bool:
 
     :returns: ``True`` when agy would depend on a locked or unreadable keyring.
     """
-    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
-    from omnigent.onboarding.gemini_auth import agy_keyring_locked_reason
+    from omnigent.onboarding.gemini_auth import agy_probe_blocked_reason
 
-    try:
-        if resolve_antigravity_credentials() is not None:
-            return False
-    except (OmnigentError, OSError, ValueError):
-        pass
-    reason = agy_keyring_locked_reason()
+    reason = agy_probe_blocked_reason()
     if reason is None:
         return False
     _logger.warning("Skipping agy readiness probes: %s", reason)
     return True
+
+
+def harness_blocked_by_agy_keyring(harness: str) -> bool:
+    """Return whether *harness* is an agy harness the keyring gate blocks now.
+
+    Lets a caller that caches readiness verdicts skip caching a keyring-caused
+    ``False``: unlocking the keyring changes nothing a binary probe would see,
+    so the next refresh must check again. Never cached.
+
+    :param harness: A harness id, e.g. ``"antigravity-native"``.
+    :returns: ``True`` only for an agy-backed harness while
+        :func:`_agy_keyring_blocks_probes` holds.
+    """
+    family = _HARNESS_FAMILY.get(canonicalize_harness(harness) or harness)
+    return family == GEMINI_FAMILY and _agy_keyring_blocks_probes()
 
 
 # Native CLI harnesses that authenticate via their own login command and can
