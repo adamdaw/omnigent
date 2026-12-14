@@ -163,6 +163,7 @@ from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
+from omnigent.onboarding.gemini_auth import agy_keyring_gate_applies
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
     probe_harness_account,
@@ -187,7 +188,6 @@ from omnigent.onboarding.harness_login import (
 )
 from omnigent.onboarding.harness_readiness import (
     configured_harness_map,
-    harness_configured_verdict,
     harness_is_configured,
 )
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, OPENAI_FAMILY
@@ -344,9 +344,13 @@ def _harness_now_configured(harness: str) -> bool:
     stamp = _quick_probe_cache.get(harness)
     if stamp is not None and now - stamp < HARNESS_READINESS_QUICK_PROBE_CACHE_TTL_S:
         return _quick_probe_cached[harness]
-    verdict, keyring_blocked = harness_configured_verdict(harness)
-    if keyring_blocked:
-        # Unlocking the keyring changes no binary; re-check on the next quick probe.
+    verdict = harness_is_configured(harness)
+    if (
+        not verdict
+        and canonicalize_harness(harness) == "antigravity-native"
+        and agy_keyring_gate_applies()
+    ):
+        # A miss may be the keyring's, and unlocking changes no binary: re-check next probe.
         return verdict
     _quick_probe_cache[harness] = now
     _quick_probe_cached[harness] = verdict

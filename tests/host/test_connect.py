@@ -2039,9 +2039,7 @@ def test_unavailable_harness_quick_probe_is_ttl_cached(monkeypatch: pytest.Monke
     from omnigent.host import connect as connect_mod
 
     calls: list[str] = []
-    monkeypatch.setattr(
-        connect_mod, "harness_configured_verdict", lambda h: (calls.append(h) or False, False)
-    )
+    monkeypatch.setattr(connect_mod, "harness_is_configured", lambda h: calls.append(h) or False)
     connect_mod._invalidate_quick_probe_cache()
     try:
         previous = {"goose-native": False, "qwen-native": False}
@@ -2053,9 +2051,7 @@ def test_unavailable_harness_quick_probe_is_ttl_cached(monkeypatch: pytest.Monke
         assert sorted(calls) == ["goose-native", "qwen-native"]
 
         # A harness that becomes configured is seen once the verdict expires.
-        monkeypatch.setattr(
-            connect_mod, "harness_configured_verdict", lambda h: (h == "goose-native", False)
-        )
+        monkeypatch.setattr(connect_mod, "harness_is_configured", lambda h: h == "goose-native")
         monkeypatch.setattr(connect_mod, "HARNESS_READINESS_QUICK_PROBE_CACHE_TTL_S", 0.0)
         assert connect_mod._unavailable_harness_became_ready(previous) is True
     finally:
@@ -2071,9 +2067,7 @@ def test_quick_probe_cache_survives_configured_flip_within_ttl(
     from omnigent.host import connect as connect_mod
 
     state = {"configured": False}
-    monkeypatch.setattr(
-        connect_mod, "harness_configured_verdict", lambda _h: (state["configured"], False)
-    )
+    monkeypatch.setattr(connect_mod, "harness_is_configured", lambda _h: state["configured"])
     connect_mod._invalidate_quick_probe_cache()
     try:
         assert connect_mod._unavailable_harness_became_ready({"goose-native": False}) is False
@@ -2093,8 +2087,8 @@ def test_quick_probe_does_not_cache_a_locked_miss_when_unlock_races_the_cache(
     """A miss the keyring caused stays uncached even if the keyring unlocks right after.
 
     The keyring unlocks between the readiness evaluation and the cache
-    insertion; the cache decision must use that evaluation's cause, so the
-    next quick probe sees agy ready.
+    decision. The cache decision reads no lock state, so it still skips the
+    miss, and the next quick probe sees agy ready.
     """
     from omnigent.host import connect as connect_mod
     from tests._helpers.agy_keyring import (
@@ -2124,7 +2118,7 @@ def test_quick_probe_does_not_cache_a_locked_miss_when_unlock_races_the_cache(
 
         assert connect_mod._unavailable_harness_became_ready(previous) is True
         assert ["/usr/bin/agy", "--version"] in recorder.agy_calls()
-        # One lock check per evaluation: the cache decision reuses its cause.
+        # One lock check per evaluation: the cache decision makes no D-Bus call.
         assert busctl_calls_while_locked == 1
     finally:
         connect_mod._invalidate_quick_probe_cache()
@@ -2157,6 +2151,82 @@ def test_quick_probe_rechecks_keyring_locked_agy_after_unlock(
         recorder.busctl_outcome = BUSCTL_UNLOCKED
         assert connect_mod._unavailable_harness_became_ready(previous) is True
         assert ["/usr/bin/agy", "--version"] in recorder.agy_calls()
+    finally:
+        connect_mod._invalidate_quick_probe_cache()
+
+
+def test_quick_probe_rechecks_agy_after_unlock_when_only_version_probe_saw_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Codex's round-4 sequence: the initial gate is unlocked, the version probe's is locked.
+
+    The verdict is False with no agy spawn. Once the keyring unlocks, the next
+    quick probe must see agy, not a cached miss from the lock-free evaluation.
+    """
+    from omnigent.host import connect as connect_mod
+    from tests._helpers.agy_keyring import (
+        BUSCTL_LOCKED,
+        BUSCTL_UNLOCKED,
+        record_agy_keyring_spawns,
+    )
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_UNLOCKED)
+    recorded_run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run
+    # busctl call 1 (initial readiness gate) is unlocked, call 2 (version probe) is
+    # locked, and every later call is unlocked.
+    scripted_outcomes = [BUSCTL_LOCKED, BUSCTL_UNLOCKED]
+
+    def _scripted_lock_state(
+        argv: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        result = recorded_run(argv, **kwargs)
+        if argv[0] == "busctl":
+            recorder.busctl_outcome = (
+                scripted_outcomes.pop(0) if scripted_outcomes else BUSCTL_UNLOCKED
+            )
+        return result
+
+    monkeypatch.setattr(subprocess, "run", _scripted_lock_state)
+    previous: dict[str, bool] = {"antigravity-native": False}
+    connect_mod._invalidate_quick_probe_cache()
+    try:
+        assert connect_mod._unavailable_harness_became_ready(previous) is False
+        assert recorder.agy_calls() == []
+
+        assert connect_mod._unavailable_harness_became_ready(previous) is True
+        assert ["/usr/bin/agy", "--version"] in recorder.agy_calls()
+    finally:
+        connect_mod._invalidate_quick_probe_cache()
+
+
+@pytest.mark.parametrize("credential", ["api-key", "token-file"])
+def test_quick_probe_still_caches_agy_miss_with_gemini_credential(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str
+) -> None:
+    """With a Gemini key or token file the keyring is irrelevant, so a miss stays cached."""
+    import omnigent.onboarding.gemini_auth as gemini_auth
+    from omnigent.host import connect as connect_mod
+    from tests._helpers.agy_keyring import BUSCTL_LOCKED, record_agy_keyring_spawns
+
+    record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    if credential == "api-key":
+        monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    else:
+        token = tmp_path / "agy-token"
+        token.write_text('{"access_token": "token"}', encoding="utf-8")
+        monkeypatch.setattr(gemini_auth, "GEMINI_OAUTH_CRED_PATHS", (token,))
+    evaluations: list[str] = []
+    monkeypatch.setattr(
+        connect_mod,
+        "harness_is_configured",
+        lambda h: evaluations.append(h) or False,
+    )
+    connect_mod._invalidate_quick_probe_cache()
+    previous: dict[str, bool] = {"antigravity-native": False}
+    try:
+        for _ in range(5):
+            assert connect_mod._unavailable_harness_became_ready(previous) is False
+        assert evaluations == ["antigravity-native"]
     finally:
         connect_mod._invalidate_quick_probe_cache()
 

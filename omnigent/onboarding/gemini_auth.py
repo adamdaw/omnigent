@@ -237,6 +237,34 @@ def agy_probe_blocked_reason() -> str | None:
     return agy_keyring_locked_reason()
 
 
+def agy_keyring_gate_applies() -> bool:
+    """Return whether :func:`agy_probe_blocked_reason` would consult the keyring.
+
+    The same precondition as :func:`agy_probe_blocked_reason` before its
+    ``busctl`` call: Linux, no configured Gemini credential, and no token file.
+    It reads no lock state and spawns nothing, so it makes no D-Bus call. A
+    ``False`` answer means the keyring is never consulted, so a caller can cache
+    a negative readiness verdict; a ``True`` answer means the lock state may
+    have changed since the verdict was computed.
+
+    :returns: ``True`` when the keyring gate applies on this host right now.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        if resolve_antigravity_credentials() is not None:
+            return False
+    except (OmnigentError, OSError, ValueError):
+        pass
+    api_key = os.environ.get(_GEMINI_API_KEY_ENV)
+    if api_key is not None and api_key.strip():
+        return False
+    return not any(_file_carries_token(path) for path in GEMINI_OAUTH_CRED_PATHS)
+
+
 def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     """Return whether ``agy`` has a usable API key or OAuth login.
 

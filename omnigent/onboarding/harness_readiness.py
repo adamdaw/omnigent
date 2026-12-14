@@ -218,9 +218,7 @@ def _install_key(canonical: str) -> str:
     return _HARNESS_FAMILY.get(canonical) or PI_KEY
 
 
-def _harness_availability_core(
-    harness: str, keyring_blocked: list[bool] | None = None
-) -> HarnessAvailability:
+def _harness_availability_core(harness: str) -> HarnessAvailability:
     """Return the detailed availability state for *harness*.
 
     Mirrors :func:`harness_is_configured` but preserves the distinction
@@ -231,8 +229,6 @@ def _harness_availability_core(
     :param harness: A harness id, e.g. ``"claude-native"``, ``"codex"``,
         ``"openai-agents"``, ``"agents_sdk"``, ``"kiro-native"``, ``"pi"``,
         ``"pi-native"``, ``"qwen"``, or ``"qwen-code"``.
-    :param keyring_blocked: When given, ``True`` is appended if this
-        evaluation returned ``False`` because the agy keyring gate held.
     :returns: A :data:`HarnessAvailability` value.``True`` when launchable;
         ``False`` or a reason string otherwise.
     """
@@ -326,8 +322,6 @@ def _harness_availability_core(
         return True
     install_key = _install_key(canonical)
     if install_key == GEMINI_FAMILY and _agy_keyring_blocks_probes():
-        if keyring_blocked is not None:
-            keyring_blocked.append(True)
         return False
     availability = _installer_only_availability(install_key)
     # Families that authenticate via file-based credentials (not a CLI login
@@ -1064,29 +1058,13 @@ def harness_is_configured(harness: str) -> bool:
         daemon doesn't gate); ``False`` when the binary is missing or on
         an unsupported version.
     """
-    return harness_configured_verdict(harness)[0]
-
-
-def harness_configured_verdict(harness: str) -> tuple[bool, bool]:
-    """Return :func:`harness_is_configured`'s verdict and whether the keyring caused a miss.
-
-    Both come from one readiness evaluation, so a caller that caches verdicts
-    can skip caching a keyring-caused ``False`` even if the keyring is
-    unlocked a moment later: unlocking changes no binary, so the next refresh
-    must check again.
-
-    :param harness: A harness id, e.g. ``"antigravity-native"``.
-    :returns: ``(configured, keyring_blocked)``; ``keyring_blocked`` is
-        ``True`` only when the agy keyring gate made this evaluation ``False``.
-    """
-    keyring_blocked: list[bool] = []
-    availability = _harness_availability_core(harness, keyring_blocked)
+    availability = _harness_availability_core(harness)
     if availability == HARNESS_CLI_UNRESPONSIVE:
         _logger.warning(
             "harness %r CLI did not respond to --version; launching unverified", harness
         )
-        return True, False
-    return availability is True, bool(keyring_blocked)
+        return True
+    return availability is True
 
 
 def _is_codex_family_harness(canonical: str) -> bool:

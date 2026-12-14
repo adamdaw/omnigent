@@ -532,3 +532,28 @@ def test_api_key_bypasses_locked_keyring(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
     monkeypatch.setattr(ga, "_secret_service_locked", lambda: True)
     assert ga.agy_keyring_locked_reason() is None
+
+
+@pytest.mark.parametrize(
+    ("credential", "applies"),
+    [("none", True), ("api-key", False), ("token-file", False)],
+)
+def test_agy_keyring_gate_applies_makes_no_busctl_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str, applies: bool
+) -> None:
+    """The applicability check mirrors the probe gate's precondition without reading the lock.
+
+    Only the precondition is decided here; the lock state is never queried, so
+    the cache decision adds no D-Bus traffic.
+    """
+    from tests._helpers.agy_keyring import BUSCTL_LOCKED, record_agy_keyring_spawns
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    if credential == "api-key":
+        monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    elif credential == "token-file":
+        (tmp_path / "agy-token").write_text('{"access_token": "token"}', encoding="utf-8")
+
+    assert ga.agy_keyring_gate_applies() is applies
+    assert recorder.busctl_calls() == []
+    assert recorder.agy_calls() == []
