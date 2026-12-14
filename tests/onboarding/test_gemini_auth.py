@@ -534,26 +534,52 @@ def test_api_key_bypasses_locked_keyring(monkeypatch: pytest.MonkeyPatch) -> Non
     assert ga.agy_keyring_locked_reason() is None
 
 
-@pytest.mark.parametrize(
-    ("credential", "applies"),
-    [("none", True), ("api-key", False), ("token-file", False)],
-)
-def test_agy_keyring_gate_applies_makes_no_busctl_call(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str, applies: bool
+def _linux_keyring_for_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, locked: bool
 ) -> None:
-    """The applicability check mirrors the probe gate's precondition without reading the lock.
+    """Make the probe gate run on Linux with no credential and a fixed lock state."""
+    from tests._helpers.providers import isolate_provider_resolution
 
-    Only the precondition is decided here; the lock state is never queried, so
-    the cache decision adds no D-Bus traffic.
-    """
-    from tests._helpers.agy_keyring import BUSCTL_LOCKED, record_agy_keyring_spawns
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "agy-token",))
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: locked)
 
-    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
-    if credential == "api-key":
-        monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
-    elif credential == "token-file":
-        (tmp_path / "agy-token").write_text('{"access_token": "token"}', encoding="utf-8")
 
-    assert ga.agy_keyring_gate_applies() is applies
-    assert recorder.busctl_calls() == []
-    assert recorder.agy_calls() == []
+def test_keyring_block_scope_records_a_locked_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A blocked probe inside the scope is recorded in the scope's list."""
+    _linux_keyring_for_scope(monkeypatch, tmp_path, locked=True)
+    with ga.agy_keyring_block_scope() as blocks:
+        assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_LOCKED_REASON
+    assert blocks == [ga.AGY_KEYRING_LOCKED_REASON]
+
+
+def test_keyring_block_scope_records_nothing_when_unlocked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unlocked keyring leaves the scope's list empty, so the verdict stays cacheable."""
+    _linux_keyring_for_scope(monkeypatch, tmp_path, locked=False)
+    with ga.agy_keyring_block_scope() as blocks:
+        assert ga.agy_probe_blocked_reason() is None
+    assert blocks == []
+
+
+def test_keyring_block_marker_does_not_leak(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Blocks outside a scope go nowhere, and a later scope starts empty."""
+    _linux_keyring_for_scope(monkeypatch, tmp_path, locked=True)
+    with ga.agy_keyring_block_scope() as first:
+        ga.agy_probe_blocked_reason()
+    assert first == [ga.AGY_KEYRING_LOCKED_REASON]
+
+    # Outside any scope: the blocking reason is returned, and the closed list is untouched.
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_LOCKED_REASON
+    assert first == [ga.AGY_KEYRING_LOCKED_REASON]
+
+    with ga.agy_keyring_block_scope() as second:
+        assert second == []
+    assert second == []

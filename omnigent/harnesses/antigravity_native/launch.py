@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.onboarding.gemini_auth import agy_keyring_locked_reason, gemini_auth_has_credential
+from omnigent.onboarding.gemini_auth import agy_probe_blocked_reason, gemini_auth_has_credential
 
 _logger = logging.getLogger(__name__)
 
@@ -133,7 +133,7 @@ def resolve_native_antigravity_launch(
             model=model if model is not None else credentials.model,
             extra_env=credentials.environment(),
         )
-    locked_reason = agy_keyring_locked_reason()
+    locked_reason = agy_probe_blocked_reason()
     if locked_reason is not None:
         raise OmnigentError(locked_reason, code=ErrorCode.HARNESS_NOT_CONFIGURED)
     if not gemini_auth_has_credential():

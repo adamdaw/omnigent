@@ -2199,34 +2199,65 @@ def test_quick_probe_rechecks_agy_after_unlock_when_only_version_probe_saw_lock(
         connect_mod._invalidate_quick_probe_cache()
 
 
+def test_logged_out_unlocked_keyring_caches_the_miss_as_base(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Logged out with the keyring unlocked, twelve quick probes cost one evaluation.
+
+    The unlocked gates record nothing, so the False is cached for the TTL: the
+    same agy spawns and busctl calls as the single evaluation that fills the
+    cache, with none on the eleven later probes.
+    """
+    from omnigent.host import connect as connect_mod
+    from tests._helpers.agy_keyring import BUSCTL_UNLOCKED, record_agy_keyring_spawns
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_UNLOCKED, signed_in=False)
+    previous: dict[str, bool] = {"antigravity-native": False}
+    connect_mod._invalidate_quick_probe_cache()
+    try:
+        assert connect_mod._unavailable_harness_became_ready(previous) is False
+        one_evaluation_agy = list(recorder.agy_calls())
+        one_evaluation_busctl = list(recorder.busctl_calls())
+        assert one_evaluation_agy == [["/usr/bin/agy", "--version"], ["/usr/bin/agy", "models"]]
+        assert len(one_evaluation_busctl) == 4
+
+        for _ in range(11):
+            assert connect_mod._unavailable_harness_became_ready(previous) is False
+        assert recorder.agy_calls() == one_evaluation_agy
+        assert recorder.busctl_calls() == one_evaluation_busctl
+    finally:
+        connect_mod._invalidate_quick_probe_cache()
+
+
 @pytest.mark.parametrize("credential", ["api-key", "token-file"])
-def test_quick_probe_still_caches_agy_miss_with_gemini_credential(
+def test_quick_probe_caches_agy_miss_with_gemini_credential_without_busctl(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, credential: str
 ) -> None:
-    """With a Gemini key or token file the keyring is irrelevant, so a miss stays cached."""
+    """With a Gemini key or token file the keyring is never consulted: no busctl, miss cached.
+
+    The miss is a too-old agy: the version probe runs and fails, so the verdict is False
+    with a real evaluation, while the keyring reads as locked the whole time.
+    """
     import omnigent.onboarding.gemini_auth as gemini_auth
     from omnigent.host import connect as connect_mod
     from tests._helpers.agy_keyring import BUSCTL_LOCKED, record_agy_keyring_spawns
 
-    record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED, version="1.0.0")
     if credential == "api-key":
         monkeypatch.setenv("GEMINI_API_KEY", "test-key")
     else:
         token = tmp_path / "agy-token"
         token.write_text('{"access_token": "token"}', encoding="utf-8")
         monkeypatch.setattr(gemini_auth, "GEMINI_OAUTH_CRED_PATHS", (token,))
-    evaluations: list[str] = []
-    monkeypatch.setattr(
-        connect_mod,
-        "harness_is_configured",
-        lambda h: evaluations.append(h) or False,
-    )
-    connect_mod._invalidate_quick_probe_cache()
     previous: dict[str, bool] = {"antigravity-native": False}
+    connect_mod._invalidate_quick_probe_cache()
     try:
-        for _ in range(5):
+        assert connect_mod._unavailable_harness_became_ready(previous) is False
+        one_evaluation_agy = list(recorder.agy_calls())
+        for _ in range(4):
             assert connect_mod._unavailable_harness_became_ready(previous) is False
-        assert evaluations == ["antigravity-native"]
+        assert recorder.busctl_calls() == []
+        assert recorder.agy_calls() == one_evaluation_agy
     finally:
         connect_mod._invalidate_quick_probe_cache()
 

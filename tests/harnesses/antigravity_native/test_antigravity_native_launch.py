@@ -26,7 +26,7 @@ def isolate_provider_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     for key in ("GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"):
         monkeypatch.delenv(key, raising=False)
         monkeypatch.delenv(f"OMNIGENT_{key}", raising=False)
-    monkeypatch.setattr(_mod, "agy_keyring_locked_reason", lambda: None)
+    monkeypatch.setattr(_mod, "agy_probe_blocked_reason", lambda: None)
 
 
 _SKIP_FLAG = "--dangerously-skip-permissions"
@@ -430,7 +430,7 @@ class TestLockedKeyringGate:
         """A locked keyring fails with a clear setup error before any agy probe."""
         from omnigent.errors import ErrorCode, OmnigentError
 
-        monkeypatch.setattr(_mod, "agy_keyring_locked_reason", lambda: self._REASON)
+        monkeypatch.setattr(_mod, "agy_probe_blocked_reason", lambda: self._REASON)
 
         def _must_not_probe() -> bool:
             raise AssertionError("locked keyring must not probe agy")
@@ -446,7 +446,7 @@ class TestLockedKeyringGate:
         """No agy argv is built while the keyring is locked."""
         from omnigent.errors import OmnigentError
 
-        monkeypatch.setattr(_mod, "agy_keyring_locked_reason", lambda: self._REASON)
+        monkeypatch.setattr(_mod, "agy_probe_blocked_reason", lambda: self._REASON)
 
         def _must_not_resolve() -> str:
             raise AssertionError("locked keyring must not build an agy launch")
@@ -462,7 +462,7 @@ class TestLockedKeyringGate:
         def _must_not_check() -> str:
             raise AssertionError("API-key launch must not check the keyring")
 
-        monkeypatch.setattr(_mod, "agy_keyring_locked_reason", _must_not_check)
+        monkeypatch.setattr(_mod, "agy_probe_blocked_reason", _must_not_check)
         assert resolve_native_antigravity_launch().auth_mode == "api-key"
 
     def test_unlocked_keyring_launches_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -61,7 +61,7 @@ def _stub_agy_binary(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(_mod, "agy_binary_path", lambda: "agy")
     monkeypatch.setattr(
-        "omnigent.harnesses.antigravity_native.launch.agy_keyring_locked_reason", lambda: None
+        "omnigent.harnesses.antigravity_native.launch.agy_probe_blocked_reason", lambda: None
     )
 
 

@@ -36,7 +36,12 @@ class AgySpawnRecorder:
 
 
 def record_agy_keyring_spawns(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, busctl_outcome: object
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    busctl_outcome: object,
+    *,
+    signed_in: bool = True,
+    version: str = "9.9.9",
 ) -> AgySpawnRecorder:
     """Run the real agy keyring gate on Linux with every subprocess recorded.
 
@@ -46,6 +51,8 @@ def record_agy_keyring_spawns(
     visible, and the agy version and login probe caches start cold.
 
     :param busctl_outcome: The first ``busctl`` outcome, e.g. :data:`BUSCTL_LOCKED`.
+    :param signed_in: ``False`` makes ``agy models`` exit 1, i.e. not logged in.
+    :param version: The version ``agy --version`` reports.
     :returns: The recorder; assert on its calls.
     """
     import sys
@@ -77,8 +84,11 @@ def record_agy_keyring_spawns(
             if isinstance(recorder.busctl_outcome, BaseException):
                 raise recorder.busctl_outcome
             return recorder.busctl_outcome  # type: ignore[return-value]
-        stdout = "agy 9.9.9\n" if argv[1:] == ["--version"] else ""
-        return subprocess.CompletedProcess(args=argv, returncode=0, stdout=stdout, stderr="")
+        stdout = f"agy {version}\n" if argv[1:] == ["--version"] else ""
+        returncode = 0 if signed_in or argv[1:] != ["models"] else 1
+        return subprocess.CompletedProcess(
+            args=argv, returncode=returncode, stdout=stdout, stderr=""
+        )
 
     monkeypatch.setattr(harness_install, "run_isolated", _recording_run)
     monkeypatch.setattr(subprocess, "run", _recording_run)
