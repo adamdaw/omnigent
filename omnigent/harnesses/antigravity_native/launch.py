@@ -42,7 +42,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.onboarding.gemini_auth import gemini_auth_has_credential
+from omnigent.onboarding.gemini_auth import (
+    agy_keyring_block_scope,
+    agy_probe_blocked_reason,
+    gemini_auth_has_credential,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -133,7 +137,16 @@ def resolve_native_antigravity_launch(
             model=model if model is not None else credentials.model,
             extra_env=credentials.environment(),
         )
-    if not gemini_auth_has_credential():
+    # The credential check runs its own keyring gate, and the keyring can lock
+    # between the two. A block seen by either gate stops the launch.
+    with agy_keyring_block_scope() as keyring_blocks:
+        locked_reason = agy_probe_blocked_reason()
+        has_credential = locked_reason is None and gemini_auth_has_credential()
+    if locked_reason is None and keyring_blocks:
+        locked_reason = keyring_blocks[0]
+    if locked_reason is not None:
+        raise OmnigentError(locked_reason, code=ErrorCode.HARNESS_NOT_CONFIGURED)
+    if not has_credential:
         _logger.warning(
             "No agy credential found (checked GEMINI_API_KEY, ~/.gemini/oauth_creds.json "
             "and ~/.gemini/antigravity-cli/antigravity-oauth-token, plus "

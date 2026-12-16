@@ -9,6 +9,7 @@ import subprocess
 import threading
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -23,6 +24,7 @@ from omnigent.harness_availability import (
     HARNESS_VERSION_TOO_LOW,
     HarnessAvailability,
 )
+from omnigent.onboarding.gemini_auth import _secret_service_locked as _REAL_SECRET_SERVICE_LOCKED
 from omnigent.onboarding.harness_readiness import (
     _READINESS_PROBE_MAX_WORKERS,
     _binary_availability_reason,
@@ -31,6 +33,7 @@ from omnigent.onboarding.harness_readiness import (
     configured_harness_map,
     harness_is_configured,
 )
+from tests._helpers.agy_keyring import stub_agy_keyring_state
 
 
 @pytest.fixture(autouse=True)
@@ -70,6 +73,9 @@ def _isolate_cli_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) ->
         monkeypatch.delenv(var, raising=False)
         monkeypatch.delenv(f"OMNIGENT_{var}", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))  # ~/.databrickscfg, gcloud ADC, …
+    # agy keyring: unreadable, as on a CI runner with no session bus. Stubbing it keeps
+    # busctl from running, and the gate then reports "no login" without spawning agy.
+    stub_agy_keyring_state(monkeypatch, None)
     # OpenCode readiness keys off its provider env vars, including the AWS
     # credential-chain variables that autoload Bedrock.
     import omnigent.onboarding.opencode_auth as _oc
@@ -175,6 +181,8 @@ def _all_clis_installed(monkeypatch: pytest.MonkeyPatch) -> None:
     # in the picker map. Treat them as logged in when the test just needs
     # "binary present".
     monkeypatch.setattr(hi, "harness_cli_logged_in", lambda _key, **_kw: True)
+    # Keep agy readiness about binary presence, not this machine's keyring state.
+    monkeypatch.setattr("omnigent.onboarding.gemini_auth._secret_service_locked", lambda: False)
 
 
 def _no_clis_installed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1038,6 +1046,125 @@ def test_unanswered_version_probe_still_requires_antigravity_credential(
     monkeypatch.setattr(_ga, "gemini_login_detected", lambda: True)
     assert configured_harness_map()["antigravity-native"] == HARNESS_CLI_UNRESPONSIVE
     assert harness_is_configured("antigravity-native") is True
+
+
+_BUSCTL_LOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b true\n")
+_BUSCTL_UNLOCKED = subprocess.CompletedProcess(args=[], returncode=0, stdout="b false\n")
+
+
+def _agy_readiness_spawn_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, busctl_outcome: object
+) -> list[list[str]]:
+    """Run agy readiness for real on Linux with every subprocess recorded.
+
+    Nothing real is spawned: ``busctl`` answers with *busctl_outcome*, ``agy``
+    reports a supported version and a signed-in ``agy models``, and the other
+    CLIs keep the :func:`_all_clis_installed` stubs. The version and login probe
+    caches start cold and no token file or Gemini key is visible.
+
+    :param busctl_outcome: A :class:`subprocess.CompletedProcess` to return, or
+        an exception for the ``busctl`` call to raise.
+    :returns: The argv of every recorded subprocess, in call order.
+    """
+    import sys
+
+    import omnigent.onboarding.gemini_auth as _ga
+
+    real_logged_in = hi.harness_cli_logged_in
+    _all_clis_installed(monkeypatch)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(_ga, "_secret_service_locked", _REAL_SECRET_SERVICE_LOCKED)
+    monkeypatch.setattr(
+        _ga, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "oauth_creds.json", tmp_path / "agy-token")
+    )
+    monkeypatch.setattr(
+        hi,
+        "harness_cli_logged_in",
+        lambda key, **kw: real_logged_in(key, **kw) if key == hi.GEMINI_FAMILY else True,
+    )
+    monkeypatch.setattr(hi, "_VERSION_PROBE_CACHE", {})
+    monkeypatch.setattr(hi, "_LOGIN_PROBE_CACHE", {})
+    stub_run = hi.run_isolated
+    calls: list[list[str]] = []
+
+    def _recording_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        argv = list(argv)
+        calls.append(argv)
+        if argv[0] == "busctl":
+            if isinstance(busctl_outcome, BaseException):
+                raise busctl_outcome
+            return busctl_outcome  # type: ignore[return-value]
+        if argv[0].endswith("/agy") and argv[1:] != ["--version"]:
+            return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")
+        return stub_run(argv, **kwargs)
+
+    monkeypatch.setattr(hi, "run_isolated", _recording_run)
+    monkeypatch.setattr(hi.subprocess, "run", _recording_run)
+    return calls
+
+
+def _agy_calls(calls: list[list[str]]) -> list[list[str]]:
+    """Return the recorded calls that executed the agy binary."""
+    return [argv for argv in calls if argv[0].endswith("/agy")]
+
+
+@pytest.mark.parametrize(
+    ("busctl_outcome", "expected_reason"),
+    [
+        (_BUSCTL_LOCKED, "login keyring is locked"),
+        (
+            subprocess.CompletedProcess(args=[], returncode=1, stdout="", stderr="no bus"),
+            "Could not read whether",
+        ),
+        (subprocess.TimeoutExpired(cmd="busctl", timeout=3.0), "Could not read whether"),
+        (FileNotFoundError("busctl"), "Could not read whether"),
+    ],
+    ids=["locked", "busctl-error", "busctl-timeout", "busctl-missing"],
+)
+def test_locked_or_unknown_keyring_readiness_spawns_no_agy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    busctl_outcome: object,
+    expected_reason: str,
+) -> None:
+    """Readiness runs no agy at all, not even ``--version``, unless the keyring is unlocked."""
+    calls = _agy_readiness_spawn_log(monkeypatch, tmp_path, busctl_outcome)
+
+    with caplog.at_level(logging.WARNING):
+        readiness = configured_harness_map()
+        configured = harness_is_configured("antigravity-native")
+
+    assert readiness["antigravity-native"] is False
+    assert readiness["native-antigravity"] is False
+    assert configured is False
+    assert _agy_calls(calls) == []
+    assert any(argv[0] == "busctl" for argv in calls)
+    assert any(expected_reason in record.getMessage() for record in caplog.records)
+
+
+def test_unlocked_keyring_readiness_probes_agy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """With the keyring unlocked, readiness probes the agy version and login as before."""
+    calls = _agy_readiness_spawn_log(monkeypatch, tmp_path, _BUSCTL_UNLOCKED)
+
+    assert configured_harness_map()["antigravity-native"] is True
+    assert harness_is_configured("antigravity-native") is True
+    agy_args = [argv[1:] for argv in _agy_calls(calls)]
+    assert ["--version"] in agy_args
+    assert any(args != ["--version"] for args in agy_args)
+
+
+def test_gemini_key_readiness_skips_keyring_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A Gemini API key makes agy keyring-independent, so busctl is never asked."""
+    calls = _agy_readiness_spawn_log(monkeypatch, tmp_path, _BUSCTL_LOCKED)
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+    assert configured_harness_map()["antigravity-native"] is True
+    assert not any(argv[0] == "busctl" for argv in calls)
 
 
 def test_claude_ready_via_managed_gateway_without_provider_or_cli_login(

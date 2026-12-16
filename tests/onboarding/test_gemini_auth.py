@@ -22,6 +22,9 @@ from omnigent.onboarding import gemini_auth as ga
 from omnigent.onboarding import harness_install
 from omnigent.onboarding.harness_install import harness_cli_logged_in
 
+# The autouse fixture stubs the lock check; keep the real one for its own tests.
+_real_secret_service_locked = ga._secret_service_locked
+
 
 def _write(path: Path, payload: object) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,6 +45,9 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     :param tmp_path: pytest's per-test temporary directory fixture.
     :returns: None.
     """
+    from tests._helpers.providers import isolate_provider_resolution
+
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     home = tmp_path / "gemini-home"
     monkeypatch.setattr(
@@ -50,6 +56,7 @@ def _isolate_detection(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         (home / "oauth_creds.json", home / "antigravity-cli" / "antigravity-oauth-token"),
     )
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", lambda key, **kwargs: False)
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: False)
 
 
 def test_macos_oauth_creds_format_detected(tmp_path: Path) -> None:
@@ -353,3 +360,267 @@ def test_cli_fallback_failure_reads_as_no_credential(
 
     monkeypatch.setattr(harness_install, "harness_cli_logged_in", _raise)
     assert ga.gemini_login_detected() is False
+
+
+# ---------------------------------------------------------------------------
+# Linux keyring lock gate
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("b false\n", False),
+        ("b true\n", True),
+        ("b false", False),
+        ("", None),
+        ("b\n", None),
+        ("s false\n", None),
+        ("b maybe\n", None),
+        ("b false extra\n", None),
+    ],
+)
+def test_parse_busctl_locked(output: str, expected: bool | None) -> None:
+    """Only a well-formed ``b true`` / ``b false`` reply yields a lock state."""
+    assert ga._parse_busctl_locked(output) is expected
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected"),
+    [
+        (subprocess.CompletedProcess([], 0, stdout="b false\n"), False),
+        (subprocess.CompletedProcess([], 0, stdout="b true\n"), True),
+        (subprocess.CompletedProcess([], 0, stdout="garbage\n"), None),
+        (subprocess.CompletedProcess([], 1, stdout="", stderr="no bus"), None),
+        (subprocess.TimeoutExpired(cmd="busctl", timeout=3.0), None),
+        (FileNotFoundError("busctl"), None),
+    ],
+)
+def test_secret_service_locked_reads_locked_property(
+    monkeypatch: pytest.MonkeyPatch, outcome: object, expected: bool | None
+) -> None:
+    """Only a well-formed ``Locked`` reply yields a state; errors read as unknown."""
+    run = (
+        Mock(side_effect=outcome) if isinstance(outcome, Exception) else Mock(return_value=outcome)
+    )
+    monkeypatch.setattr(ga.subprocess, "run", run)
+
+    assert _real_secret_service_locked() is expected
+    argv = run.call_args.args[0]
+    assert argv[:2] == ("busctl", "--user")
+    assert "/org/freedesktop/secrets/aliases/default" in argv
+    assert argv[-2:] == ("org.freedesktop.Secret.Collection", "Locked")
+    assert run.call_args.kwargs["stdin"] == subprocess.DEVNULL
+    assert run.call_args.kwargs["timeout"] == ga._SECRET_SERVICE_CHECK_TIMEOUT_S
+
+
+def _real_agy_probe(monkeypatch: pytest.MonkeyPatch, returncode: int = 0) -> Mock:
+    """Route detection through the real ``agy models`` probe with a mocked spawn."""
+    monkeypatch.setattr(harness_install, "harness_cli_logged_in", harness_cli_logged_in)
+    monkeypatch.setattr(harness_install, "_LOGIN_PROBE_CACHE", {})
+    monkeypatch.setattr(harness_install, "resolve_cli_binary", lambda name: "/mock/bin/agy")
+    run = Mock(return_value=subprocess.CompletedProcess([], returncode))
+    monkeypatch.setattr(harness_install, "run_isolated", run)
+    return run
+
+
+def test_locked_keyring_on_linux_skips_agy_probe(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A locked keyring reads as not ready without spawning agy, and says why."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: True)
+    run = _real_agy_probe(monkeypatch)
+
+    with caplog.at_level("WARNING", logger=ga.__name__):
+        assert ga.gemini_login_detected() is False
+    run.assert_not_called()
+    assert any("login keyring is locked" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [FileNotFoundError("busctl"), subprocess.TimeoutExpired(cmd="busctl", timeout=3.0)],
+    ids=["busctl-missing", "busctl-timeout"],
+)
+def test_unreadable_keyring_on_linux_skips_agy_probe(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failure: Exception
+) -> None:
+    """A missing or hung busctl blocks agy and says unlocking will not fix it."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ga, "_secret_service_locked", _real_secret_service_locked)
+    busctl = Mock(side_effect=failure)
+    monkeypatch.setattr(ga.subprocess, "run", busctl)
+    run = _real_agy_probe(monkeypatch)
+
+    with caplog.at_level("WARNING", logger=ga.__name__):
+        assert ga.gemini_login_detected() is False
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_UNREADABLE_REASON
+    busctl.assert_called()
+    run.assert_not_called()
+    assert any("Could not read whether" in record.message for record in caplog.records)
+
+
+def test_keyring_lock_verdict_is_not_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    """After the keyring is unlocked, the next readiness check probes agy again."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    locked = True
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: locked)
+    run = _real_agy_probe(monkeypatch)
+
+    assert ga.gemini_login_detected() is False
+    run.assert_not_called()
+    locked = False
+    assert ga.gemini_login_detected() is True
+    run.assert_called_once()
+
+
+def test_unlocked_keyring_on_linux_keeps_agy_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unlocked keyring leaves the existing ``agy models`` probe unchanged."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    run = _real_agy_probe(monkeypatch, returncode=1)
+
+    assert ga.gemini_login_detected() is False
+    run.assert_called_once()
+
+
+@pytest.mark.parametrize("platform", ["darwin", "win32"])
+def test_non_linux_does_not_check_secret_service(
+    monkeypatch: pytest.MonkeyPatch, platform: str
+) -> None:
+    """macOS and Windows keep probing agy directly; the Secret Service check is Linux-only."""
+    monkeypatch.setattr(sys, "platform", platform)
+    check = Mock(side_effect=AssertionError("only Linux may query the Secret Service"))
+    monkeypatch.setattr(ga, "_secret_service_locked", check)
+    run = _real_agy_probe(monkeypatch)
+
+    assert ga.gemini_login_detected() is True
+    assert ga.agy_probe_blocked_reason() is None
+    run.assert_called_once()
+    check.assert_not_called()
+
+
+def test_token_file_bypasses_locked_keyring(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A usable token file stays ready on Linux even while the keyring is locked."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    linux = _write(
+        tmp_path / "antigravity-cli" / "antigravity-oauth-token",
+        {"auth_method": "oauth", "token": {"access_token": "ya29.linux"}},
+    )
+    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (linux,))
+    check = Mock(side_effect=AssertionError("token file must not need the keyring"))
+    monkeypatch.setattr(ga, "_secret_service_locked", check)
+
+    assert ga.gemini_login_detected() is True
+    assert ga.agy_probe_blocked_reason() is None
+    check.assert_not_called()
+
+
+def test_agy_probe_blocked_reason_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With no API key or token file, the reason tracks the live lock state."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: True)
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_LOCKED_REASON
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: None)
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_UNREADABLE_REASON
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: False)
+    assert ga.agy_probe_blocked_reason() is None
+
+
+def test_api_key_bypasses_locked_keyring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An API key launch does not depend on the keyring."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: True)
+    assert ga.agy_probe_blocked_reason() is None
+
+
+def _linux_keyring_for_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, locked: bool
+) -> None:
+    """Make the probe gate run on Linux with no credential and a fixed lock state."""
+    from tests._helpers.providers import isolate_provider_resolution
+
+    isolate_provider_resolution(monkeypatch, tmp_path / "config")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ga, "GEMINI_OAUTH_CRED_PATHS", (tmp_path / "agy-token",))
+    monkeypatch.setattr(ga, "_secret_service_locked", lambda: locked)
+
+
+def test_keyring_block_scope_records_a_locked_probe(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A blocked probe inside the scope is recorded in the scope's list."""
+    _linux_keyring_for_scope(monkeypatch, tmp_path, locked=True)
+    with ga.agy_keyring_block_scope() as blocks:
+        assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_LOCKED_REASON
+    assert blocks == [ga.AGY_KEYRING_LOCKED_REASON]
+
+
+def test_keyring_block_scope_records_nothing_when_unlocked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unlocked keyring leaves the scope's list empty, so the verdict stays cacheable."""
+    _linux_keyring_for_scope(monkeypatch, tmp_path, locked=False)
+    with ga.agy_keyring_block_scope() as blocks:
+        assert ga.agy_probe_blocked_reason() is None
+    assert blocks == []
+
+
+def test_keyring_block_marker_does_not_leak(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Blocks outside a scope go nowhere, and a later scope starts empty."""
+    _linux_keyring_for_scope(monkeypatch, tmp_path, locked=True)
+    with ga.agy_keyring_block_scope() as first:
+        ga.agy_probe_blocked_reason()
+    assert first == [ga.AGY_KEYRING_LOCKED_REASON]
+
+    # Outside any scope: the blocking reason is returned, and the closed list is untouched.
+    assert ga.agy_probe_blocked_reason() == ga.AGY_KEYRING_LOCKED_REASON
+    assert first == [ga.AGY_KEYRING_LOCKED_REASON]
+
+    with ga.agy_keyring_block_scope() as second:
+        assert second == []
+    assert second == []
+
+
+def _callers_by_name(names: set[str]) -> dict[str, set[str]]:
+    """Map each name in *names* to the qualified functions in ``omnigent`` that reference it."""
+    import ast
+
+    import omnigent
+
+    package_root = Path(omnigent.__file__).parent
+    callers: dict[str, set[str]] = {name: set() for name in names}
+    for source_path in package_root.rglob("*.py"):
+        tree = ast.parse(source_path.read_text(encoding="utf-8"))
+        module = source_path.relative_to(package_root).with_suffix("").as_posix()
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.FunctionDef | ast.AsyncFunctionDef):
+                continue
+            for node in ast.walk(function):
+                name = node.id if isinstance(node, ast.Name) else getattr(node, "attr", None)
+                if name in callers:
+                    callers[name].add(f"{module}:{function.name}")
+    return callers
+
+
+def test_keyring_lock_check_has_one_entry_point() -> None:
+    """Every keyring gate goes through ``agy_probe_blocked_reason``, which records the block.
+
+    A direct call to the lock check would return a block that no
+    :func:`agy_keyring_block_scope` sees, so a keyring-caused miss could be
+    cached or a launch could continue.
+    """
+    callers = _callers_by_name(
+        {"_linux_keyring_locked_reason", "_secret_service_locked", "_SECRET_SERVICE_LOCKED_ARGV"}
+    )
+    assert callers == {
+        "_linux_keyring_locked_reason": {"onboarding/gemini_auth:agy_probe_blocked_reason"},
+        "_secret_service_locked": {"onboarding/gemini_auth:_linux_keyring_locked_reason"},
+        "_SECRET_SERVICE_LOCKED_ARGV": {"onboarding/gemini_auth:_secret_service_locked"},
+    }

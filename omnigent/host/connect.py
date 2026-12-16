@@ -163,6 +163,7 @@ from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.inner import _proc
+from omnigent.onboarding.gemini_auth import agy_keyring_block_scope
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
     probe_harness_account,
@@ -343,7 +344,12 @@ def _harness_now_configured(harness: str) -> bool:
     stamp = _quick_probe_cache.get(harness)
     if stamp is not None and now - stamp < HARNESS_READINESS_QUICK_PROBE_CACHE_TTL_S:
         return _quick_probe_cached[harness]
-    verdict = harness_is_configured(harness)
+    with agy_keyring_block_scope() as keyring_blocks:
+        verdict = harness_is_configured(harness)
+    if keyring_blocks:
+        # A keyring gate held agy back during this evaluation, so the verdict may
+        # only reflect the lock. Unlocking changes no binary: re-check next probe.
+        return verdict
     _quick_probe_cache[harness] = now
     _quick_probe_cached[harness] = verdict
     return verdict

@@ -19,7 +19,9 @@ from packaging.version import Version
 import omnigent._platform as _platform
 from omnigent.inner import _proc
 from omnigent.onboarding import harness_install as hi
+from omnigent.onboarding.gemini_auth import _secret_service_locked
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
+from tests._helpers.agy_keyring import BUSCTL_LOCKED, BUSCTL_UNLOCKED, record_agy_keyring_spawns
 from tests._helpers.polling import poll_until
 
 # Captured before the autouse fixture forbids Popen, for the tests that need a
@@ -43,6 +45,7 @@ _INSTALLER_LEAVING_A_CHILD = (
 # (on the shared module object), so tests that need a real subprocess call
 # can bypass that stub.
 _REAL_SUBPROCESS_RUN = subprocess.run
+_REAL_SECRET_SERVICE_LOCKED = _secret_service_locked
 
 
 @pytest.fixture(autouse=True)
@@ -83,6 +86,8 @@ def _stub_cli_fallback_dirs(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(hi.subprocess, "Popen", _forbid_popen)
+    # Keep agy probes about the stubbed binary, not this machine's keyring state.
+    monkeypatch.setattr("omnigent.onboarding.gemini_auth._secret_service_locked", lambda: False)
 
 
 class FakeInstaller:
@@ -600,6 +605,79 @@ def test_harness_setup_hint_antigravity_surfaces_sign_in(harness: str) -> None:
     assert "antigravity.google/cli/install.sh" in hint
     assert "agy" in hint
     assert "sign" in hint.lower()
+
+
+@pytest.mark.parametrize(
+    ("busctl_outcome", "expected_reason"),
+    [
+        (BUSCTL_LOCKED, "AGY_KEYRING_LOCKED_REASON"),
+        (FileNotFoundError("busctl"), "AGY_KEYRING_UNREADABLE_REASON"),
+    ],
+    ids=["locked", "busctl-missing"],
+)
+def test_harness_setup_hint_names_keyring_when_agy_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    busctl_outcome: object,
+    expected_reason: str,
+) -> None:
+    """An installed agy blocked by the keyring gets the keyring fix, not install/sign-in."""
+    import omnigent.onboarding.gemini_auth as gemini_auth
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, busctl_outcome)
+    monkeypatch.setattr(gemini_auth, "_secret_service_locked", _REAL_SECRET_SERVICE_LOCKED)
+
+    hint = hi.harness_setup_hint("antigravity-native")
+
+    assert hint == getattr(gemini_auth, expected_reason)
+    assert "install" not in hint.lower()
+    assert recorder.agy_calls() == []
+
+
+def test_missing_agy_keeps_install_diagnosis_while_keyring_is_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A missing agy is still reported missing, with the install hint, whatever the keyring."""
+    import omnigent.onboarding.gemini_auth as gemini_auth
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    monkeypatch.setattr(gemini_auth, "_secret_service_locked", _REAL_SECRET_SERVICE_LOCKED)
+    monkeypatch.setattr(hi, "resolve_cli_binary", lambda _name: None)
+
+    assert hi.missing_harness_cli("antigravity-native") == hi.harness_install_spec(GEMINI_FAMILY)
+    assert "antigravity.google/cli/install.sh" in hi.harness_setup_hint("antigravity-native")
+    assert recorder.calls == []
+
+
+def test_menu_login_status_runs_no_agy_past_a_cached_version_while_keyring_is_locked(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The setup menu's installed-and-signed-in check spawns no agy while locked.
+
+    A cached --version reports agy installed without a probe; the login status
+    (`agy models`) must still be gated, and the blocked miss must not be cached.
+    """
+    import time
+
+    import omnigent.onboarding.gemini_auth as gemini_auth
+
+    recorder = record_agy_keyring_spawns(monkeypatch, tmp_path, BUSCTL_LOCKED)
+    monkeypatch.setattr(gemini_auth, "_secret_service_locked", _REAL_SECRET_SERVICE_LOCKED)
+    signature = ("/usr/bin/agy", 1, 1)
+    monkeypatch.setattr(hi, "_binary_signature", lambda _binary: signature)
+    hi._VERSION_PROBE_CACHE[signature] = ("9.9.9", time.monotonic() + 60.0)
+
+    installed = hi.harness_cli_installed(GEMINI_FAMILY)
+    signed_in = installed and hi.harness_cli_logged_in(GEMINI_FAMILY)
+
+    assert installed is True
+    assert signed_in is False
+    assert recorder.agy_calls() == []
+    assert recorder.busctl_calls()
+
+    recorder.busctl_outcome = BUSCTL_UNLOCKED
+    assert hi.harness_cli_logged_in(GEMINI_FAMILY) is True
+    assert recorder.agy_calls() == [["/usr/bin/agy", "models"]]
 
 
 def test_install_command_rejects_non_npm_harness() -> None:

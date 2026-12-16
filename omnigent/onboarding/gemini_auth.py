@@ -56,8 +56,13 @@ failure — an unreadable home, a missing ``agy`` binary, a hung or non-zero
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 
 from omnigent.onboarding import harness_install
@@ -78,6 +83,34 @@ GEMINI_OAUTH_CRED_PATHS: tuple[Path, ...] = (DEFAULT_GEMINI_OAUTH_CREDS, LINUX_G
 # both places.
 _OAUTH_CRED_FIELDS: tuple[str, ...] = ("access_token", "refresh_token")
 _GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
+
+_logger = logging.getLogger(__name__)
+
+# Reads only the default Secret Service collection's ``Locked`` flag: no secret
+# is read and no unlock prompt is raised. Prints e.g. ``b false``.
+_SECRET_SERVICE_LOCKED_ARGV: tuple[str, ...] = (
+    "busctl",
+    "--user",
+    "get-property",
+    "org.freedesktop.secrets",
+    "/org/freedesktop/secrets/aliases/default",
+    "org.freedesktop.Secret.Collection",
+    "Locked",
+)
+_SECRET_SERVICE_CHECK_TIMEOUT_S = 3.0
+# agy run against a locked keyring times out and stops using the keyring for an
+# hour, so Linux launches wait until the collection is known to be unlocked.
+AGY_KEYRING_LOCKED_REASON = (
+    "The login keyring is locked, so agy was not started. "
+    "Unlock the login keyring, then agy will be detected."
+)
+# Unlocking does not help here: the lock state itself is unknown.
+AGY_KEYRING_UNREADABLE_REASON = (
+    "Could not read whether the login keyring is locked (busctl is missing, the "
+    "user session bus is unreachable, or no Secret Service answered), so agy was "
+    "not started. Make busctl and the user session bus available to Omnigent, or "
+    "configure a Gemini API key."
+)
 
 
 def _file_carries_token(path: Path) -> bool:
@@ -116,6 +149,120 @@ def _file_carries_token(path: Path) -> bool:
     return False
 
 
+def _parse_busctl_locked(output: str) -> bool | None:
+    """Parse ``busctl get-property`` output for a boolean property.
+
+    :param output: busctl stdout, e.g. ``"b false\\n"``.
+    :returns: The boolean value, or ``None`` when *output* is not a ``b`` value.
+    """
+    parts = output.split()
+    if len(parts) != 2 or parts[0] != "b" or parts[1] not in ("true", "false"):
+        return None
+    return parts[1] == "true"
+
+
+def _secret_service_locked() -> bool | None:
+    """Return whether the Secret Service default collection is locked.
+
+    :returns: ``True`` when busctl reports ``Locked`` as ``b true``, ``False``
+        for ``b false``, and ``None`` when the state is unknown: busctl is
+        missing, times out, exits non-zero, or prints anything else.
+    """
+    try:
+        result = subprocess.run(
+            _SECRET_SERVICE_LOCKED_ARGV,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=_SECRET_SERVICE_CHECK_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return _parse_busctl_locked(result.stdout)
+
+
+def _linux_keyring_locked_reason() -> str | None:
+    """Return why agy must not be launched on this platform, or ``None``.
+
+    :returns: :data:`AGY_KEYRING_LOCKED_REASON` on Linux when the default
+        keyring collection is locked, :data:`AGY_KEYRING_UNREADABLE_REASON`
+        when its lock state cannot be read, and ``None`` otherwise.
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    locked = _secret_service_locked()
+    if locked is False:
+        return None
+    return AGY_KEYRING_LOCKED_REASON if locked else AGY_KEYRING_UNREADABLE_REASON
+
+
+# The keyring blocks recorded by the evaluation running in this context, or
+# ``None`` outside an :func:`agy_keyring_block_scope`. See that function.
+_KEYRING_BLOCKS: ContextVar[list[str] | None] = ContextVar("agy_keyring_blocks", default=None)
+
+
+@contextmanager
+def agy_keyring_block_scope() -> Iterator[list[str]]:
+    """Collect each keyring block that gates inside one evaluation.
+
+    While the scope is active, every :func:`agy_probe_blocked_reason` that
+    returns a blocking reason appends it to the yielded list. A caller that
+    caches a verdict checks the list: a verdict computed while agy was blocked
+    must not be cached, because unlocking the keyring changes no binary. The
+    list lives in a :class:`~contextvars.ContextVar`, so it is visible only to
+    calls made synchronously in this context. Calls outside a scope record
+    nothing, and a scope opened inside another starts with an empty list.
+
+    :yields: The list that receives each blocking reason, in call order.
+    """
+    blocks: list[str] = []
+    token = _KEYRING_BLOCKS.set(blocks)
+    try:
+        yield blocks
+    finally:
+        _KEYRING_BLOCKS.reset(token)
+
+
+def agy_probe_blocked_reason() -> str | None:
+    """Return why no automatic ``agy`` probe may run now, or ``None``.
+
+    This is the only caller of :func:`_linux_keyring_locked_reason`, so every
+    keyring gate goes through it and every block is recorded. A configured
+    Gemini key, an ambient ``GEMINI_API_KEY`` or a token file makes the
+    keyring irrelevant: agy then launches without it, as in
+    :func:`~omnigent.harnesses.antigravity_native.launch.resolve_native_antigravity_launch`,
+    so those return ``None`` without checking it. Never cached: each call
+    re-reads the lock state. A blocking reason is also recorded in the
+    enclosing :func:`agy_keyring_block_scope`, if there is one.
+
+    :returns: :data:`AGY_KEYRING_LOCKED_REASON` or
+        :data:`AGY_KEYRING_UNREADABLE_REASON` when agy would depend on a locked
+        or unreadable Linux keyring; ``None`` when running agy is safe.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.harnesses.antigravity_native.credentials import resolve_antigravity_credentials
+
+    try:
+        if resolve_antigravity_credentials() is not None:
+            return None
+    except (OmnigentError, OSError, ValueError):
+        pass
+    api_key = os.environ.get(_GEMINI_API_KEY_ENV)
+    if api_key is not None and api_key.strip():
+        return None
+    if any(_file_carries_token(path) for path in GEMINI_OAUTH_CRED_PATHS):
+        return None
+    reason = _linux_keyring_locked_reason()
+    if reason is not None:
+        blocks = _KEYRING_BLOCKS.get()
+        if blocks is not None:
+            blocks.append(reason)
+    return reason
+
+
 def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     """Return whether ``agy`` has a usable API key or OAuth login.
 
@@ -151,6 +298,10 @@ def gemini_auth_has_credential(creds_path: Path | None = None) -> bool:
     if any(_file_carries_token(path) for path in paths):
         return True
     if creds_path is not None:
+        return False
+    locked_reason = agy_probe_blocked_reason()
+    if locked_reason is not None:
+        _logger.warning("Skipping the agy login probe: %s", locked_reason)
         return False
     # Modern agy can keep OAuth solely in the OS keyring on any platform.
     # Ask its status command rather than inferring login from settings files.
