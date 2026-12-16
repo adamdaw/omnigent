@@ -3927,11 +3927,8 @@ async def _auto_create_hermes_terminal(
         model = launch_config.model_override or _hermes_native_model_from_spec(agent_spec)
         if model is not None:
             hermes_args.extend(["--model", model])
-    if (
-        launch_config.reasoning_effort is not None
-        and not any(
-            arg == "--reasoning" or arg.startswith("--reasoning=") for arg in hermes_args
-        )
+    if launch_config.reasoning_effort is not None and not any(
+        arg == "--reasoning" or arg.startswith("--reasoning=") for arg in hermes_args
     ):
         hermes_args.extend(["--reasoning", launch_config.reasoning_effort])
     # Resolve the per-session HERMES_HOME early: the fork block below needs it
