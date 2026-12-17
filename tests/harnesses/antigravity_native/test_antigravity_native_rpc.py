@@ -39,6 +39,7 @@ _CONVERSATION_ID = "90468e33-38c3-4e48-ae9f-03c843196227"
 @pytest.fixture(autouse=True)
 def isolated_rpc_owners(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rpc, "_RPC_PORT_OWNERS", OrderedDict())
+    monkeypatch.setattr(rpc, "_RPC_PORT_SCHEMES", OrderedDict())
 
 
 @pytest.fixture
@@ -2667,3 +2668,198 @@ def test_pid_listen_ports_empty_when_neither_source_attributes(
     monkeypatch.setattr(rpc.psutil, "Process", _Proc)
     monkeypatch.setattr(rpc, "_run_lsof_listen_ports", lambda _pid: "")
     assert rpc._pid_listen_ports(72753) == []
+
+
+# ---------------------------------------------------------------------------
+# Plain-HTTP connect-RPC support (agy >= 1.5.32 single-port HTTP listener)
+# ---------------------------------------------------------------------------
+
+
+def test_heartbeat_ok_falls_back_to_http_and_caches_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    When ``https://`` fails with a TLS/transport error (as on agy >= 1.5.32),
+    ``_heartbeat_ok`` retries over ``http://`` and caches the working scheme
+    for subsequent RPC calls on that port.
+    """
+    seen_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("[SSL: WRONG_VERSION_NUMBER]", request=request)
+        if request.url.path.endswith("/Heartbeat"):
+            return httpx.Response(200, json={"lastExtensionHeartbeat": "2026-12-17T00:00:00Z"})
+        return httpx.Response(200, json={"steps": []})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_handler))
+    assert rpc._heartbeat_ok(33461) is True
+    assert seen_urls == [
+        "https://127.0.0.1:33461/exa.language_server_pb.LanguageServerService/Heartbeat",
+        "http://127.0.0.1:33461/exa.language_server_pb.LanguageServerService/Heartbeat",
+    ]
+    assert rpc._rpc_url(33461, "Heartbeat").startswith("http://127.0.0.1:33461/")
+
+    # Subsequent Heartbeat and RPC calls go straight to http:// without a TLS retry.
+    seen_urls.clear()
+    assert rpc._heartbeat_ok(33461) is True
+    assert rpc.get_trajectory_steps(33461, _CONVERSATION_ID) == []
+    assert seen_urls == [
+        "http://127.0.0.1:33461/exa.language_server_pb.LanguageServerService/Heartbeat",
+        "http://127.0.0.1:33461/exa.language_server_pb.LanguageServerService/GetCascadeTrajectorySteps",
+    ]
+
+
+def test_heartbeat_ok_rejects_non_rpc_http_port_without_caching_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    On older dual-port agy, the higher plain-HTTP port fails TLS and returns
+    404 over HTTP; ``_heartbeat_ok`` must still return False and not cache http.
+    """
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("[SSL: WRONG_VERSION_NUMBER]", request=request)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_handler))
+    assert rpc._heartbeat_ok(52549) is False
+    assert 52549 not in rpc._RPC_PORT_SCHEMES
+
+
+@pytest.mark.parametrize("http_failure", ["400", "connect_error"])
+def test_heartbeat_ok_recovers_when_recycled_port_switches_http_to_https(
+    monkeypatch: pytest.MonkeyPatch, http_failure: str
+) -> None:
+    """
+    If a cached ``http`` port is recycled by a TLS ``agy``, Go's TLS server
+    answers plain HTTP with HTTP 400 (or closes the connection); ``_heartbeat_ok``
+    must retry over ``https://`` and update the cached scheme.
+    """
+    rpc._remember_rpc_port_scheme(52548, "http")
+    seen_schemes: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_schemes.append(request.url.scheme)
+        if request.url.scheme == "http":
+            if http_failure == "400":
+                return httpx.Response(400, text="Client sent an HTTP request to an HTTPS server")
+            raise httpx.ConnectError("protocol error", request=request)
+        return httpx.Response(200, json={"lastExtensionHeartbeat": "2026-12-17T00:00:00Z"})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_handler))
+    assert rpc._heartbeat_ok(52548) is True
+    assert seen_schemes == ["http", "https"]
+    assert rpc._rpc_scheme_for_port(52548) == "https"
+
+
+async def test_stream_agent_state_updates_uses_cached_http_scheme(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After HTTP discovery, ``stream_agent_state_updates`` connects over ``http://``."""
+    rpc._remember_rpc_port_scheme(33461, "http")
+    seen_urls: list[str] = []
+    frame = rpc._encode_connect_envelope({"update": {"status": "IDLE"}})
+    trailer = struct.pack(">BI", rpc._FRAME_FLAG_TRAILER, 2) + b"{}"
+
+    async def _handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(200, content=frame + trailer)
+
+    monkeypatch.setattr(rpc, "_ASYNC_HTTP_TRANSPORT", httpx.MockTransport(_handler))
+    updates = [item async for item in rpc.stream_agent_state_updates(33461, _CONVERSATION_ID)]
+    assert updates == [{"status": "IDLE"}]
+    assert seen_urls == [
+        "http://127.0.0.1:33461/exa.language_server_pb.LanguageServerService/StreamAgentStateUpdates"
+    ]
+
+
+def test_logged_rpc_ports_supports_http_only_and_prefers_https_grpc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+) -> None:
+    """
+    Launch logs from agy >= 1.5.32 announce ``for HTTP`` without ``for HTTPS (gRPC)``.
+    When both lines exist (older dual-port agy), ``HTTPS (gRPC)`` is preferred.
+    """
+    monkeypatch.setattr(rpc, "_pid_listen_ports", lambda pid: [])
+
+    # agy 1.5.32 single-port HTTP launch log
+    http_dir = tmp_path / "http_only"
+    http_dir.mkdir(mode=0o700)
+    http_log = http_dir / "agy.log"
+    http_log.write_text(
+        "I1216 18:21:13.082990 31 server.go:3675] "
+        "Starting language server process with pid 101\n"
+        "I1216 18:21:13.084116 31 server.go:3751] Language server version: 1.5.32\n"
+        "I1216 18:21:13.084467 31 server.go:1715] "
+        "Language server listening on random port at 33461 for HTTP\n"
+    )
+    p101 = authenticated_agy[101]
+    p101_args = p101.cmdline()
+    p101.cmdline = lambda: [*p101_args, f"--log-file={http_log}"]
+    p101.create_time = lambda: http_log.stat().st_mtime - 1
+    assert rpc._logged_rpc_ports(101) == [33461]
+
+    # Older dual-port agy launch log with HTTP before HTTPS (gRPC) -> HTTPS wins
+    dual_dir = tmp_path / "dual_port"
+    dual_dir.mkdir(mode=0o700)
+    dual_log = dual_dir / "agy.log"
+    dual_log.write_text(
+        "I0916 21:44:59.897510 67 server.go:1568] "
+        "Starting language server process with pid 102\n"
+        "I0916 21:44:59.899000 67 server.go:628] "
+        "Language server listening on random port at 52551 for HTTP\n"
+        "I0916 21:44:59.899314 67 server.go:629] "
+        "Language server listening on random port at 52550 for HTTPS (gRPC)\n"
+    )
+    p102 = authenticated_agy[102]
+    p102_args = p102.cmdline()
+    p102.cmdline = lambda: [*p102_args, f"--log-file={dual_log}"]
+    p102.create_time = lambda: dual_log.stat().st_mtime - 1
+    assert rpc._logged_rpc_ports(102) == [52550]
+
+
+def test_cold_start_and_discovery_work_against_http_only_agy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, authenticated_agy: dict[int, Mock]
+) -> None:
+    """
+    End-to-end discovery for agy >= 1.5.32: pane-scoped cold start resolves the
+    single plain-HTTP port instead of polling forever.
+    """
+    monkeypatch.setattr(rpc, "_pane_pid", lambda *_: 101)
+    monkeypatch.setattr(rpc, "_agy_pid_in_pane_subtree", lambda pid: pid)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.scheme == "https":
+            raise httpx.ConnectError("[SSL: WRONG_VERSION_NUMBER]", request=request)
+        if request.headers.get("x-codeium-csrf-token") != {52548: "first", 52550: "second"}.get(
+            request.url.port
+        ):
+            return httpx.Response(401)
+        if request.url.path.endswith("/Heartbeat"):
+            return httpx.Response(200, json={"lastExtensionHeartbeat": "2026-12-17T00:00:00Z"})
+        owner = _CONVERSATION_ID if request.url.port == 52550 else "other-conversation"
+        return httpx.Response(200, json={"metadata": {"rootConversationId": owner}})
+
+    monkeypatch.setattr(rpc, "_HTTP_TRANSPORT", httpx.MockTransport(_handler))
+    assert (
+        rpc.resolve_cold_start_agy_rpc_port(tmux_socket=tmp_path / "tmux.sock", tmux_target="main")
+        == 52548
+    )
+    assert rpc.resolve_language_server_port(_CONVERSATION_ID) == 52550
+    assert rpc._rpc_scheme_for_port(52548) == "http"
+    assert rpc._rpc_scheme_for_port(52550) == "http"
+
+
+def test_rpc_scheme_cache_evicts_least_recently_used_at_128_entries() -> None:
+    for port in range(51000, 51128):
+        rpc._remember_rpc_port_scheme(port, "http")
+    # Touch 51000 so 51001 becomes least recently used.
+    assert rpc._rpc_scheme_for_port(51000) == "http"
+    rpc._remember_rpc_port_scheme(51128, "http")
+    assert len(rpc._RPC_PORT_SCHEMES) == 128
+    assert 51000 in rpc._RPC_PORT_SCHEMES
+    assert 51001 not in rpc._RPC_PORT_SCHEMES
+    assert rpc._rpc_scheme_for_port(51001) == "https"
