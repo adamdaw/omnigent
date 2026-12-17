@@ -19,19 +19,23 @@ turns). It provides, over agy's connect-RPC surface:
 How agy exposes a control surface (verified end-to-end; see
 ``docs/claude/antigravity-sidecar-spike.md``):
 
-* A running ``agy`` process opens **two** ephemeral ``127.0.0.1`` TCP LISTEN
-  ports. The **lower** one is a TLS HTTP/2 **connect-RPC** server hosting
-  ``exa.language_server_pb.LanguageServerService``; the higher one is a plain
-  HTTP surface that 404s. The TLS cert is self-signed, so the client uses
-  ``verify=False``.
+* Earlier ``agy`` releases open **two** ephemeral ``127.0.0.1`` TCP LISTEN
+  ports: the **lower** one is a TLS HTTP/2 **connect-RPC** server hosting
+  ``exa.language_server_pb.LanguageServerService`` (self-signed cert, so the
+  client uses ``verify=False``), and the higher one is a plain HTTP surface
+  that 404s. Newer ``agy`` releases (verified on 1.5.32) bind a **single**
+  plain-HTTP loopback port serving the same connect-RPC surface. Discovery
+  probes ``https://`` first and falls back to ``http://`` on TLS/transport
+  mismatch, caching the working scheme per port.
 * The ports are ephemeral and not configurable
   (``ANTIGRAVITY_SIDECAR_WEB_PORT`` is a sidecar-plugin no-op), so they are
   discovered from the loopback socket table — psutil per agy pid (cross-platform
   and already a hard dependency), falling back to ``lsof`` and then to
   ``/proc/net/tcp`` on hosts where the socket cannot be attributed to a pid.
   Omnigent launches also have a private startup log that identifies the live
-  process and its HTTPS port, allowing authenticated discovery without socket
-  attribution. Environment proxies are disabled for all local RPC traffic.
+  process and its listening port (``for HTTPS (gRPC)`` or ``for HTTP``),
+  allowing authenticated discovery without socket attribution. Environment
+  proxies are disabled for all local RPC traffic.
 * Ownership probe: ``POST .../GetConversationMetadata`` with REQUEST body
   ``{"conversationId": "<id>"}`` returns HTTP 200 whose RESPONSE echoes that id at
   ``metadata.rootConversationId`` for a hosted conversation, and HTTP 500
@@ -172,6 +176,30 @@ _RPC_PORT_OWNERS: OrderedDict[int, psutil.Process] = OrderedDict()
 _RPC_PORT_OWNERS_LOCK = threading.Lock()
 _MAX_RPC_PORT_OWNERS = 128
 
+# Cache the validated transport scheme ("https" or "http") per loopback port.
+# Earlier agy versions bind a TLS connect-RPC port; agy >= 1.5.32 binds a single
+# plain-HTTP loopback port. Default is "https" when unprobed.
+_RPC_PORT_SCHEMES: OrderedDict[int, str] = OrderedDict()
+_RPC_PORT_SCHEMES_LOCK = threading.Lock()
+_MAX_RPC_PORT_SCHEMES = 128
+
+
+def _rpc_scheme_for_port(port: int) -> str:
+    with _RPC_PORT_SCHEMES_LOCK:
+        scheme = _RPC_PORT_SCHEMES.get(port)
+        if scheme is not None:
+            _RPC_PORT_SCHEMES.move_to_end(port)
+            return scheme
+    return "https"
+
+
+def _remember_rpc_port_scheme(port: int, scheme: str) -> None:
+    with _RPC_PORT_SCHEMES_LOCK:
+        _RPC_PORT_SCHEMES[port] = scheme
+        _RPC_PORT_SCHEMES.move_to_end(port)
+        if len(_RPC_PORT_SCHEMES) > _MAX_RPC_PORT_SCHEMES:
+            _RPC_PORT_SCHEMES.popitem(last=False)
+
 
 def _assert_loopback_url(url: str) -> None:
     """
@@ -202,11 +230,15 @@ def _rpc_url(port: int, method: str) -> str:
     """
     Build the connect-RPC URL for a LanguageServerService method.
 
-    :param port: agy connect-RPC (TLS) port, e.g. ``52548``.
+    Uses the scheme last validated for ``port`` by :func:`_heartbeat_ok`
+    (``"https"`` by default; ``"http"`` for ``agy`` >= 1.5.32 single-port
+    plain-HTTP listeners).
+
+    :param port: agy connect-RPC port, e.g. ``52548``.
     :param method: RPC method name, e.g. ``"SendAgentMessage"``.
-    :returns: Full ``https://127.0.0.1:<port>/<service>/<method>`` URL.
+    :returns: Full ``https://`` or ``http://`` loopback URL.
     """
-    return f"https://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
+    return f"{_rpc_scheme_for_port(port)}://{_LOOPBACK}:{port}/{_LS_SERVICE}/{method}"
 
 
 def _flag_value(args: list[str], flag: str) -> str | None:
@@ -232,7 +264,7 @@ def _namespace_pid(pid: int) -> int:
 
 
 def _logged_rpc_ports(pid: int) -> list[int]:
-    """Read the HTTPS bind announcement from this process's private launch log."""
+    """Read the bind announcement from this process's private launch log."""
     try:
         process = psutil.Process(pid)
         args = process.cmdline()
@@ -256,14 +288,29 @@ def _logged_rpc_ports(pid: int) -> list[int]:
             prefix + rf"Starting language server process with pid {_namespace_pid(pid)}", lines[0]
         ):
             return []
+        https_ports: list[int] = []
+        http_ports: list[int] = []
         for line in lines[1:]:
-            match = re.fullmatch(
+            https_match = re.fullmatch(
                 prefix + r"Language server listening on random port at (\d+) for HTTPS \(gRPC\)",
                 line,
             )
-            if match and process.is_running():
-                port = int(match[1])
-                return [port] if 0 < port < 65536 else []
+            if https_match:
+                port = int(https_match[1])
+                if 0 < port < 65536 and port not in https_ports:
+                    https_ports.append(port)
+                continue
+            http_match = re.fullmatch(
+                prefix + r"Language server listening on random port at (\d+) for HTTP",
+                line,
+            )
+            if http_match:
+                port = int(http_match[1])
+                if 0 < port < 65536 and port not in http_ports:
+                    http_ports.append(port)
+        ports = https_ports or http_ports
+        if ports and process.is_running():
+            return ports
     except (OSError, psutil.Error):
         pass
     return []
@@ -555,26 +602,43 @@ def _heartbeat_ok(port: int) -> bool:
     """
     Return whether a port answers the connect-RPC ``Heartbeat`` with HTTP 200.
 
-    This is the canonical "is this the TLS connect-RPC port" probe: agy's lower
-    port returns 200 for ``Heartbeat {}``; the higher plain-HTTP port does not
-    (it 404s, or the TLS handshake fails). Any transport/TLS error counts as
-    "not it".
+    Probes using the port's cached/default scheme first (``https`` by default)
+    and falls back to the alternate scheme on a transport/TLS mismatch (or
+    HTTP 400 when probing ``http`` against an ``https`` server after port
+    recycling). This supports both older dual-port ``agy`` (TLS connect-RPC on
+    the lower port, plain-HTTP 404 on the higher port) and ``agy`` >= 1.5.32
+    (single plain-HTTP connect-RPC port). On HTTP 200 the working scheme is
+    cached for ``port`` so subsequent RPCs use it directly.
 
     :param port: Candidate loopback port, e.g. ``52548``.
     :returns: ``True`` only when ``Heartbeat`` returns HTTP 200.
     """
     url = _rpc_url(port, _METHOD_HEARTBEAT)
     _assert_loopback_url(url)
-    try:
-        with _sync_client(_PROBE_TIMEOUT_S) as client:
-            response = client.post(
-                url,
-                headers=_rpc_headers(port),
-                content=b"{}",
-            )
-    except httpx.HTTPError:
+    parsed = urlparse(url)
+    alt_scheme = "http" if parsed.scheme == "https" else "https"
+    alt_url = parsed._replace(scheme=alt_scheme).geturl()
+    _assert_loopback_url(alt_url)
+    headers = _rpc_headers(port)
+    with _sync_client(_PROBE_TIMEOUT_S) as client:
+        try:
+            response = client.post(url, headers=headers, content=b"{}")
+        except httpx.HTTPError:
+            response = None
+        if response is not None:
+            if response.status_code == 200:
+                _remember_rpc_port_scheme(port, parsed.scheme)
+                return True
+            if not (parsed.scheme == "http" and response.status_code == 400):
+                return False
+        try:
+            alt_response = client.post(alt_url, headers=headers, content=b"{}")
+        except httpx.HTTPError:
+            return False
+        if alt_response.status_code == 200:
+            _remember_rpc_port_scheme(port, alt_scheme)
+            return True
         return False
-    return response.status_code == 200
 
 
 def _conversation_matches(port: int, conversation_id: str) -> bool:
