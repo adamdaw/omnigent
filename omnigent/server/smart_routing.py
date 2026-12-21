@@ -2670,6 +2670,7 @@ async def route_turn(
     catalog: Sequence[str] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Pick the best model for a turn via the deployment's routing backends.
 
@@ -2777,6 +2778,17 @@ async def route_turn(
             )
             return None, None
 
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import (
+            HardRoutingConstraintError,
+            filter_eligible_candidates,
+            no_eligible_worker_error,
+        )
+
+        available, _reject_reasons = filter_eligible_candidates(available, constraints)
+        if not available:
+            raise HardRoutingConstraintError(no_eligible_worker_error(_reject_reasons))
+
     _prep_s = time.monotonic() - _prep_started
     _route_started = time.monotonic()
     call = await route_with_fallback(
@@ -2832,6 +2844,28 @@ async def route_turn(
         raw_model = raw_model or model
         model = substitute
 
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import (
+            HardRoutingConstraintError,
+            validate_routing_decision,
+        )
+
+        check = validate_routing_decision(
+            harness=harness,
+            model=model,
+            constraints=constraints,
+            offered_candidates=available,
+        )
+        if not check.ok:
+            _logger.info(
+                "smart_routing: route_turn rejected pick session=%s harness=%s model=%s: %s",
+                session_id,
+                harness,
+                model,
+                check.error_message(),
+            )
+            raise HardRoutingConstraintError(check.error_message())
+
     _logger.info("smart_routing: session=%s model=%s", session_id, model)
     # The rationale paraphrases the user's prompt, so it stays off INFO.
     _logger.debug("smart_routing: session=%s rationale=%s", session_id, result.rationale)
@@ -2871,8 +2905,12 @@ async def route_turn_or_decline(
         :func:`route_turn` answered at all, including its own "no verdict"
         answers, which are ordinary declines rather than failures.
     """
+    from omnigent.server.routing_constraints import HardRoutingConstraintError
+
     try:
         model, verdict = await route_turn(harness, user_message, **kwargs)
+    except HardRoutingConstraintError as exc:
+        return None, None, str(exc)
     except Exception as exc:  # a routing outage must never drop a turn
         _logger.exception("smart_routing: route_turn failed; the turn runs unrouted")
         return None, None, f"Routing call failed: {failure_detail(exc)}"

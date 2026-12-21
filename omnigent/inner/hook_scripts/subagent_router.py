@@ -363,6 +363,59 @@ def spawn_task_name(
     return ""
 
 
+_CONSTRAINT_KEYS: tuple[str, ...] = (
+    "routing_constraints",
+    "constraints",
+    "require_cross_vendor_review",
+    "implementer_model",
+    "implementer_harness",
+    "implementer_vendor",
+    "allowed_vendors",
+    "disallowed_vendors",
+    "disallowed_models",
+    "prior_model_attempts",
+    "max_same_model_retries",
+    "configured_harnesses",
+)
+
+
+def _has_active_hard_constraints(tool_input: Mapping[str, Any]) -> bool:
+    """Return ``True`` when *tool_input* carries any hard routing constraint."""
+    merged: dict[str, Any] = dict(tool_input)
+    for nested_key in ("routing_constraints", "constraints"):
+        nested = tool_input.get(nested_key)
+        if nested is None:
+            continue
+        if not isinstance(nested, Mapping):
+            # Malformed constraints must fail closed rather than silently allow.
+            return True
+        merged.update(nested)
+
+    raw_req = merged.get("require_cross_vendor_review")
+    if raw_req is True or (raw_req is not None and not isinstance(raw_req, bool)):
+        return True
+    if raw_req is None and merged.get("purpose") == "review":
+        if any(
+            isinstance(merged.get(k), str) and str(merged.get(k)).strip()
+            for k in ("implementer_model", "implementer_harness", "implementer_vendor")
+        ):
+            return True
+    for list_or_map_key in (
+        "configured_harnesses",
+        "allowed_vendors",
+        "disallowed_vendors",
+        "disallowed_models",
+        "prior_model_attempts",
+    ):
+        val = merged.get(list_or_map_key)
+        if val is not None:
+            if list_or_map_key in ("configured_harnesses", "allowed_vendors"):
+                return True
+            if not isinstance(val, (list, tuple, set, Mapping)) or bool(val):
+                return True
+    return False
+
+
 def build_route_request(
     tool_input: dict[str, Any],  # type: ignore[explicit-any]
     *,
@@ -410,7 +463,7 @@ def build_route_request(
     requested = requested if isinstance(requested, str) and requested else None
     if requested is not None and requested_model_resolver is not None:
         requested = requested_model_resolver(requested)
-    return {
+    body: dict[str, Any] = {
         "harness": harness,
         "task_name": spawn_task_name(tool_input, task_keys),
         # The spawn's human task label — what ties the persisted decision back
@@ -423,6 +476,13 @@ def build_route_request(
         # as the recorded ``attempted_override``.
         "requested_model": requested,
     }
+    purpose = tool_input.get("purpose")
+    if isinstance(purpose, str) and purpose.strip():
+        body["purpose"] = purpose.strip()
+    for key in _CONSTRAINT_KEYS:
+        if key in tool_input and tool_input[key] is not None:
+            body[key] = tool_input[key]
+    return body
 
 
 def request_decision(
@@ -854,9 +914,15 @@ def route_pre_tool_use(
     tool_input = payload.get("tool_input")
     if not isinstance(tool_input, dict):
         return None
+    has_constraints = _has_active_hard_constraints(tool_input)
     discovered_dir = discover_router_dir(router_dir)
     endpoint = read_router_endpoint(discovered_dir)
     if endpoint is None:
+        if has_constraints:
+            return _deny(
+                "Hard routing constraints are active, but no Omnigent routing endpoint "
+                "is advertised to verify compliance; refusing unverified spawn."
+            )
         return None
     resolved_session = (
         endpoint.session_id
@@ -864,6 +930,11 @@ def route_pre_tool_use(
         or resolve_session_id(endpoint, bridge_dir=bridge_dir or router_dir)
     )
     if not resolved_session:
+        if has_constraints:
+            return _deny(
+                "Hard routing constraints are active, but the session id could not be "
+                "resolved for verification; refusing unverified spawn."
+            )
         return None
     if parent_model is None:
         parent_model = (
@@ -887,6 +958,11 @@ def route_pre_tool_use(
     )
     decision = request_decision(endpoint, resolved_session, body, timeout=timeout)
     if decision is None:
+        if has_constraints:
+            return _deny(
+                "Hard routing constraints are active, but the Omnigent routing endpoint "
+                "could not be reached to verify compliance; refusing unverified spawn."
+            )
         return None
     translator = (
         model_translator_factory(bridge_dir or router_dir)

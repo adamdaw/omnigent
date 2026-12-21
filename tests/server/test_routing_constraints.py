@@ -357,6 +357,143 @@ def test_validate_escalation_retry_limits_and_excluded_models() -> None:
         validate_routing_decision(harness="codex-native", model=None, constraints=under_limit).ok
         is True
     )
+    # Equivalent model spellings split across keys must aggregate before checking exhaustion.
+    split_aliases = RoutingConstraints(
+        prior_model_attempts={"gpt-5.5": 1, "gpt-5-5": 1},
+        max_same_model_retries=1,
+    )
+    assert (
+        validate_routing_decision(harness="codex-native", model=None, constraints=split_aliases).ok
+        is False
+    )
+
+
+def test_serialization_preserves_explicit_cross_vendor_opt_out() -> None:
+    from omnigent.runner.subagent_routing import (
+        ROUTING_CONSTRAINTS_LABEL_KEY,
+        encode_routing_constraints_label,
+        parse_routing_constraints_label,
+    )
+
+    opt_out = RoutingConstraints.from_payload(
+        {
+            "purpose": "review",
+            "implementer_model": "claude-opus-5-5",
+            "require_cross_vendor_review": False,
+            "disallowed_models": ["system.ai.gpt-5-4"],
+        }
+    )
+    assert opt_out is not None
+    assert opt_out.require_cross_vendor_review is False
+
+    # Round-trip through to_payload() / from_payload() and session label encoding.
+    round_tripped = RoutingConstraints.from_payload(opt_out.to_payload())
+    assert round_tripped is not None
+    assert round_tripped.require_cross_vendor_review is False
+    assert round_tripped.disallowed_models == frozenset({"system.ai.gpt-5-4"})
+
+    encoded = encode_routing_constraints_label(opt_out)
+    from_label = parse_routing_constraints_label({ROUTING_CONSTRAINTS_LABEL_KEY: encoded})
+    assert from_label is not None
+    assert from_label.require_cross_vendor_review is False
+    assert (
+        validate_routing_decision(
+            harness="claude-native",
+            model="claude-sonnet-5",
+            constraints=from_label,
+        ).ok
+        is True
+    )
+
+
+def test_inner_subagent_router_hook_forwards_constraints_and_fails_closed(tmp_path: Any) -> None:
+    from omnigent.inner.hook_scripts import subagent_router as hook_mod
+
+    tool_input = {
+        "description": "Review auth diff",
+        "prompt": "Check auth changes",
+        "subagent_type": "reviewer",
+        "purpose": "review",
+        "routing_constraints": {"implementer_model": "claude-opus-5-5"},
+    }
+    req_body = hook_mod.build_route_request(
+        tool_input,
+        harness="claude-native",
+        parent_model="claude-sonnet-5",
+        task_keys=("subagent_type",),
+        include_prompt=True,
+        prompt_keys=("prompt",),
+        description_keys=("description",),
+    )
+    assert req_body["purpose"] == "review"
+    assert req_body["routing_constraints"] == {"implementer_model": "claude-opus-5-5"}
+
+    payload = {"tool_name": "Agent", "tool_input": tool_input}
+    # 1. Missing router advertisement fails closed when hard constraints are active.
+    missing_out = hook_mod.route_pre_tool_use(
+        payload,
+        harness="claude-native",
+        router_dir=tmp_path,
+        task_keys=("subagent_type",),
+        include_prompt=True,
+        prompt_keys=("prompt",),
+        description_keys=("description",),
+    )
+    assert missing_out is not None
+    assert missing_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 2. Loopback transport failure fails closed when hard constraints are active.
+    (tmp_path / hook_mod.ADVERTISEMENT_FILE).write_text(
+        json.dumps(
+            {
+                "url": "http://127.0.0.1:1",
+                "token": "secret",
+                "session_id": "conv_1",
+                "pid": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with patch.object(hook_mod, "request_decision", return_value=None):
+        with patch.object(
+            hook_mod,
+            "read_router_endpoint",
+            return_value=hook_mod.RouterEndpoint(
+                url="http://127.0.0.1:1", token="secret", session_id="conv_1"
+            ),
+        ):
+            failed_out = hook_mod.route_pre_tool_use(
+                payload,
+                harness="claude-native",
+                router_dir=tmp_path,
+                task_keys=("subagent_type",),
+                include_prompt=True,
+                prompt_keys=("prompt",),
+                description_keys=("description",),
+            )
+    assert failed_out is not None
+    assert failed_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 3. Unconstrained spawn still fails open (returns None) on transport failure.
+    unconstrained = {"tool_name": "Agent", "tool_input": {"prompt": "explore repo"}}
+    with patch.object(hook_mod, "request_decision", return_value=None):
+        with patch.object(
+            hook_mod,
+            "read_router_endpoint",
+            return_value=hook_mod.RouterEndpoint(
+                url="http://127.0.0.1:1", token="secret", session_id="conv_1"
+            ),
+        ):
+            open_out = hook_mod.route_pre_tool_use(
+                unconstrained,
+                harness="claude-native",
+                router_dir=tmp_path,
+                task_keys=("subagent_type",),
+                include_prompt=True,
+                prompt_keys=("prompt",),
+                description_keys=("description",),
+            )
+    assert open_out is None
 
 
 def test_filter_eligible_candidates_surfaces_actionable_reasons_when_empty() -> None:

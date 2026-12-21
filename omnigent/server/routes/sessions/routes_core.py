@@ -3975,6 +3975,34 @@ def register_core_routes(
                     None if clear_model else model_override,
                     agent_store,
                 )
+            from omnigent.runner.subagent_routing import parse_routing_constraints_label
+
+            try:
+                persisted_constraints = parse_routing_constraints_label(conv_for_model.labels)
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"Invalid persisted routing constraints on session: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            if persisted_constraints is not None and not persisted_constraints.is_empty:
+                from omnigent.server.routing_constraints import validate_routing_decision
+
+                patch_harness = await asyncio.to_thread(
+                    _resolve_harness,
+                    conv_for_model,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+                patch_check = validate_routing_decision(
+                    harness=patch_harness,
+                    model=None if clear_model else model_override,
+                    constraints=persisted_constraints,
+                )
+                if not patch_check.ok:
+                    raise OmnigentError(
+                        patch_check.error_message(),
+                        code=ErrorCode.INVALID_INPUT,
+                    )
 
         # Cost-control switch: ``"off"`` is a real stored value here,
         # so the clear signal is an explicit JSON null (field present,

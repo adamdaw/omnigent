@@ -301,6 +301,13 @@ class RoutingConstraints:
             data["purpose"] = self.purpose
         if self.require_cross_vendor_review:
             data["require_cross_vendor_review"] = True
+        elif self.purpose == "review" and any(
+            x is not None
+            for x in (self.implementer_model, self.implementer_harness, self.implementer_vendor)
+        ):
+            # Preserve an explicit opt-out so ``from_payload`` does not re-enable
+            # cross-vendor review when ``purpose == "review"`` plus implementer identity.
+            data["require_cross_vendor_review"] = False
         if self.implementer_model is not None:
             data["implementer_model"] = self.implementer_model
         if self.implementer_harness is not None:
@@ -465,6 +472,10 @@ class ConstraintViolation:
 
 CONSTRAINT_VIOLATION_PREFIX = "Routing constraint violation:"
 NO_ELIGIBLE_WORKER_PREFIX = "No eligible worker satisfies hard routing constraints"
+
+
+class HardRoutingConstraintError(ValueError):
+    """Raised when a routing call rejects due to an active hard constraint."""
 
 
 def is_hard_constraint_error(error: str | None) -> bool:
@@ -666,8 +677,16 @@ def validate_routing_decision(
             else constraints.max_same_model_retries
         )
         if model is None:
+            aggregated_attempts: dict[str, int] = {}
+            representative_name: dict[str, str] = {}
+            for attempted_model, count in constraints.prior_model_attempts.items():
+                bare = _bare_model_key(attempted_model)
+                aggregated_attempts[bare] = aggregated_attempts.get(bare, 0) + count
+                representative_name.setdefault(bare, attempted_model)
             exhausted = sorted(
-                m for m, count in constraints.prior_model_attempts.items() if count > max_retries
+                representative_name[bare]
+                for bare, total in aggregated_attempts.items()
+                if total > max_retries
             )
             if exhausted:
                 violations.append(

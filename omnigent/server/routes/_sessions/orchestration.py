@@ -8692,6 +8692,8 @@ async def _forward_event_to_runner(
                 # rather than raising. Raised here it became a 500 on the
                 # events POST, so a router that was merely down cost the user
                 # a message that had already been persisted.
+                from omnigent.server.routing_constraints import is_hard_constraint_error
+
                 _routed_model, _verdict, _turn_route_err = await route_turn_or_decline(
                     _harness,
                     _user_text,
@@ -8700,7 +8702,13 @@ async def _forward_event_to_runner(
                     catalog=await _native_turn_catalog(session_id, conv, runner_client),
                     gateway_backed=_turn_backed,
                     allow_static_fallback=_turn_backed,
+                    constraints=_session_constraints,
                 )
+                if _routed_model is None and is_hard_constraint_error(_turn_route_err):
+                    raise OmnigentError(
+                        _turn_route_err or "Hard routing constraint violation.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
                 if _turn_route_err is not None:
                     # Not routed, and visibly so — the turn runs on the
                     # session's own model with the reason on its card.
@@ -9539,6 +9547,36 @@ async def _dispatch_session_event_to_runner_impl(
                 _native_parent_conv is not None
                 and subagent_routing_enabled(_native_parent_conv.subagent_routing_override)
             )
+        _native_constraints = None
+        if conv.labels:
+            from omnigent.runner.subagent_routing import parse_routing_constraints_label
+
+            try:
+                _native_constraints = parse_routing_constraints_label(conv.labels)
+            except ValueError as _exc:
+                if pending_id is not None:
+                    pending_inputs.resolve(session_id, pending_id)
+                raise OmnigentError(
+                    f"Invalid persisted routing constraints on session: {_exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from _exc
+        if _native_constraints is not None and not _native_constraints.is_empty:
+            _native_constraint_host = await _session_routing_host(conv, host_store)
+            if _native_constraint_host is None and _native_parent_conv is not None:
+                _native_constraint_host = await _session_routing_host(
+                    _native_parent_conv, host_store
+                )
+            _native_readiness = (
+                getattr(_native_constraint_host, "configured_harnesses", None)
+                if _native_constraint_host is not None
+                else None
+            )
+            if isinstance(_native_readiness, dict):
+                from dataclasses import replace as _dc_replace
+
+                _native_constraints = _dc_replace(
+                    _native_constraints, configured_harnesses=_native_readiness
+                )
         _native_routing_enabled = (
             conv.cost_control_mode_override == "on" and conv.parent_conversation_id is None
         ) or _native_parent_routing_on
@@ -9557,94 +9595,146 @@ async def _dispatch_session_event_to_runner_impl(
         _native_applied_model: str | None = None
         _native_prior_model = conv.model_override
         _native_report: dict[str, Any] | None = None
-        if (
-            _native_routing_enabled
-            and not (has_explicit_model_label(conv.labels) and conv.model_override is not None)
-            and (conv.model_override is None or conv.parent_conversation_id is not None)
-        ):
-            from omnigent.server.smart_routing import route_turn_or_decline
-
-            _harness = _native_pane_harness(conv)
-            _user_text = _extract_user_text_for_routing(body)
-            # Cross-family spawns belong to auto-harness sessions: a pinned
-            # session's children stay in its family (the rule the in-harness
-            # spawn gate applies via ``candidate_models(cross_harness=False)``).
-            # This pane already runs another family's CLI, so the parent's
-            # family has no candidate for it and nothing is routed.
-            _native_out_of_family = _out_of_family_spawn_notice(
-                conv, _native_parent_conv, _harness
-            )
-            if _user_text and _native_out_of_family is not None:
-                _native_routed_model, _native_verdict = _unavailable_routing_card(
-                    _native_out_of_family
-                )
-                _native_route_failed = True
-            elif _user_text:
-                _native_runner_client = await _get_runner_client(session_id, runner_router)
-                # This pane's own family decides which router can serve it: off
-                # the gateway the built-in judge routes off the pane's picker
-                # vocabulary, which is the only reachable candidate set anyway.
-                _native_backed = _gateway_backed(
-                    await _session_routing_host(conv, host_store), (_harness or "",)
-                )
-                # ``_or_decline``: a routing outage must not 500 the message
-                # POST. The pane keeps its own model and the card says why.
-                (
-                    _native_routed_model,
-                    _native_verdict,
-                    _native_route_err,
-                ) = await route_turn_or_decline(
-                    _harness,
-                    _user_text,
-                    session_id=session_id,
-                    runner_client=_native_runner_client,
-                    catalog=await _native_turn_catalog(session_id, conv, _native_runner_client),
-                    gateway_backed=_native_backed,
-                    allow_static_fallback=_native_backed,
-                )
-                if _native_route_err is not None:
-                    _native_routed_model, _native_verdict = _unavailable_routing_card(
-                        _native_route_err
-                    )
-                    _native_route_failed = True
-                if _native_routed_model is not None and not _native_route_failed:
-                    # A pane that already took a routed turn can only be moved
-                    # by ``/model``, so the pick must be in its vocabulary —
-                    # true of every top-level turn (the pane is up before
-                    # routing runs) and of a child from its second spawn on.
-                    # On a pane's first routed turn the launch env carries the
-                    # id, so no spelling exists to require.
-                    _native_pane_routed_before = ROUTING_DECISION_LABEL_KEY in conv.labels
-                    _native_applied_model = (
-                        _routed_turn_model_spelling(session_id, conv, _native_routed_model)
-                        if _native_scope == "turn" or _native_pane_routed_before
-                        else _native_routed_model
-                    )
-                if _native_applied_model is not None:
-                    try:
-                        await asyncio.to_thread(
-                            conversation_store.update_conversation,
-                            session_id,
-                            model_override=_native_routed_model,
-                        )
-                        _publish_routed_model(session_id, _native_applied_model)
-                    except (OSError, ValueError):
-                        _logger.warning(
-                            "smart_routing: persist failed for native session=%s",
-                            session_id,
-                            exc_info=True,
-                            extra={"session_id": session_id},
-                        )
-        # ────────────────────────────────────────────────────────────
-        # Forward the message, carrying any routed model in-band. The
-        # executor applies ``/model`` and injects the message as ONE step
-        # under its pane lock, so the switch can't race the message inject
-        # on the tmux pane (the earlier separate ``model_change`` POST did,
-        # dropping the first message). model_override alone is applied only
-        # at spawn, so the in-band switch is what makes routing take on an
-        # already-running pane.
         forwarded = False
         try:
+            if (
+                _native_routing_enabled
+                and not (
+                    has_explicit_model_label(conv.labels) and conv.model_override is not None
+                )
+                and (conv.model_override is None or conv.parent_conversation_id is not None)
+            ):
+                from omnigent.server.routing_constraints import (
+                    is_hard_constraint_error,
+                    validate_routing_decision,
+                )
+                from omnigent.server.smart_routing import route_turn_or_decline
+
+                _harness = _native_pane_harness(conv)
+                _user_text = _extract_user_text_for_routing(body)
+                # Cross-family spawns belong to auto-harness sessions: a pinned
+                # session's children stay in its family (the rule the in-harness
+                # spawn gate applies via ``candidate_models(cross_harness=False)``).
+                # This pane already runs another family's CLI, so the parent's
+                # family has no candidate for it and nothing is routed.
+                _native_out_of_family = _out_of_family_spawn_notice(
+                    conv, _native_parent_conv, _harness
+                )
+                if _user_text and _native_out_of_family is not None:
+                    _native_routed_model, _native_verdict = _unavailable_routing_card(
+                        _native_out_of_family
+                    )
+                    _native_route_failed = True
+                elif _user_text:
+                    _native_runner_client = await _get_runner_client(session_id, runner_router)
+                    # This pane's own family decides which router can serve it: off
+                    # the gateway the built-in judge routes off the pane's picker
+                    # vocabulary, which is the only reachable candidate set anyway.
+                    _native_backed = _gateway_backed(
+                        await _session_routing_host(conv, host_store), (_harness or "",)
+                    )
+                    # ``_or_decline``: a routing outage must not 500 the message
+                    # POST. The pane keeps its own model and the card says why.
+                    (
+                        _native_routed_model,
+                        _native_verdict,
+                        _native_route_err,
+                    ) = await route_turn_or_decline(
+                        _harness,
+                        _user_text,
+                        session_id=session_id,
+                        runner_client=_native_runner_client,
+                        catalog=await _native_turn_catalog(
+                            session_id, conv, _native_runner_client
+                        ),
+                        gateway_backed=_native_backed,
+                        allow_static_fallback=_native_backed,
+                        constraints=_native_constraints,
+                    )
+                    if _native_routed_model is None and is_hard_constraint_error(
+                        _native_route_err
+                    ):
+                        raise OmnigentError(
+                            _native_route_err or "Hard routing constraint violation.",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    if _native_route_err is not None:
+                        _native_routed_model, _native_verdict = _unavailable_routing_card(
+                            _native_route_err
+                        )
+                        _native_route_failed = True
+                    if _native_routed_model is not None and not _native_route_failed:
+                        if _native_constraints is not None and not _native_constraints.is_empty:
+                            _native_pick_check = validate_routing_decision(
+                                harness=_harness,
+                                model=_native_routed_model,
+                                constraints=_native_constraints,
+                            )
+                            if not _native_pick_check.ok:
+                                raise OmnigentError(
+                                    _native_pick_check.error_message(),
+                                    code=ErrorCode.INVALID_INPUT,
+                                )
+                        # A pane that already took a routed turn can only be moved
+                        # by ``/model``, so the pick must be in its vocabulary —
+                        # true of every top-level turn (the pane is up before
+                        # routing runs) and of a child from its second spawn on.
+                        # On a pane's first routed turn the launch env carries the
+                        # id, so no spelling exists to require.
+                        _native_pane_routed_before = ROUTING_DECISION_LABEL_KEY in conv.labels
+                        _native_applied_model = (
+                            _routed_turn_model_spelling(session_id, conv, _native_routed_model)
+                            if _native_scope == "turn" or _native_pane_routed_before
+                            else _native_routed_model
+                        )
+                    if _native_applied_model is not None:
+                        try:
+                            await asyncio.to_thread(
+                                conversation_store.update_conversation,
+                                session_id,
+                                model_override=_native_routed_model,
+                            )
+                            _publish_routed_model(session_id, _native_applied_model)
+                        except (OSError, ValueError):
+                            _logger.warning(
+                                "smart_routing: persist failed for native session=%s",
+                                session_id,
+                                exc_info=True,
+                                extra={"session_id": session_id},
+                            )
+            # Final pre-dispatch hard-constraint boundary for native-terminal
+            # delivery: whether routing ran, fell back on an outage, or was
+            # disabled, never forward a message that violates persisted constraints.
+            if _native_constraints is not None and not _native_constraints.is_empty:
+                from omnigent.server.routing_constraints import validate_routing_decision
+
+                _effective_native_model = (
+                    _native_routed_model
+                    if _native_applied_model is not None
+                    else (
+                        body.model_override
+                        if body.model_override is not None
+                        else conv.model_override
+                    )
+                )
+                _native_final_check = validate_routing_decision(
+                    harness=native_harness or _resolve_harness(conv),
+                    model=_effective_native_model,
+                    constraints=_native_constraints,
+                )
+                if not _native_final_check.ok:
+                    raise OmnigentError(
+                        _native_final_check.error_message(),
+                        code=ErrorCode.INVALID_INPUT,
+                    )
+            # ────────────────────────────────────────────────────────────
+            # Forward the message, carrying any routed model in-band. The
+            # executor applies ``/model`` and injects the message as ONE step
+            # under its pane lock, so the switch can't race the message inject
+            # on the tmux pane (the earlier separate ``model_change`` POST did,
+            # dropping the first message). model_override alone is applied only
+            # at spawn, so the in-band switch is what makes routing take on an
+            # already-running pane.
             # Native initialization or model routing may outlast the run shown by the UI.
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
@@ -12874,6 +12964,17 @@ async def _resolve_native_smart_routing(
     # models from each arm's own pre-launch catalog, which every arm can run.
     ungatewayed = _ungatewayed_native_harnesses(host, AUTO_NATIVE_ROUTING_HARNESSES)
     if ungatewayed and not (_oss_routing_available() or _non_gateway_external_available()):
+        if create_constraints is not None and not create_constraints.is_empty:
+            early_check = validate_routing_decision(
+                harness=None,
+                model=getattr(body, "model_override", None),
+                constraints=create_constraints,
+            )
+            if not early_check.ok:
+                raise OmnigentError(
+                    early_check.error_message(),
+                    code=ErrorCode.INVALID_INPUT,
+                )
         return None, None, None, _ungatewayed_auto_routing_error(ungatewayed)
     backed = not ungatewayed
     installed = _installed_native_harnesses(host)
