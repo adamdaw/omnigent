@@ -179,7 +179,33 @@ def _args_hash(tool_name: str, arguments: object) -> str:
     return _hashlib.sha256(blob.encode()).hexdigest()
 
 
-def detect_loop(window: int = 10, threshold: int = 3) -> PolicyCallable:
+_LOOP_SHELL_TOOLS: frozenset[str] = frozenset(
+    {"Bash", "bash", "Shell", "shell", "sys_os_shell", "terminal", "developer__shell"}
+)
+
+DEFAULT_LOOP_EXEMPT_TOOLS: frozenset[str] = frozenset({"sys_read_inbox", "get_goal"})
+
+DEFAULT_LOOP_EXEMPT_SHELL_PATTERNS: tuple[str, ...] = (
+    r"^\s*(?:sleep|clocksleep)\s+\d+(?:\.\d+)?[smhd]?\s*$",
+)
+
+
+def _extract_shell_command(arguments: object) -> str | None:
+    if not isinstance(arguments, dict):
+        return None
+    for key in ("command", "cmd"):
+        val = arguments.get(key)
+        if isinstance(val, str):
+            return val
+    return None
+
+
+def detect_loop(
+    window: int = 10,
+    threshold: int = 3,
+    exempt_tools: list[str] | tuple[str, ...] | None = None,
+    exempt_shell_patterns: list[str] | tuple[str, ...] | None = None,
+) -> PolicyCallable:
     """Factory: detect repeated identical tool calls.
 
     Tracks recent tool-call hashes in ``session_state`` as a
@@ -188,21 +214,43 @@ def detect_loop(window: int = 10, threshold: int = 3) -> PolicyCallable:
     appears *threshold* times within the last *window* calls,
     returns ASK so the user can break the loop.
 
-    This catches the #1 token-waste pattern — an agent retrying
-    the exact same failing tool call — which
-    ``max_tool_calls_per_session`` cannot detect because it only
-    counts total calls.
+    Expected waiting/polling patterns (such as ``sys_read_inbox``,
+    ``get_goal``, and pure ``sleep``/``clocksleep`` shell waits)
+    are exempt by default so orchestrators and subagents waiting
+    on background work do not trigger false-positive ASKs or evict
+    genuine loop hashes from the sliding window.
 
     :param window: Number of recent calls to consider.
         Defaults to ``10``. Clamped to a minimum of ``1``.
     :param threshold: How many times a call must repeat within
         *window* to trigger. Defaults to ``3``. Clamped to a
         minimum of ``1``.
+    :param exempt_tools: Tool names exempt from loop detection.
+        Defaults to ``DEFAULT_LOOP_EXEMPT_TOOLS``; pass ``[]`` to
+        disable tool exemptions.
+    :param exempt_shell_patterns: Regex patterns matched against
+        the full shell command string on shell tools. Defaults to
+        ``DEFAULT_LOOP_EXEMPT_SHELL_PATTERNS``; pass ``[]`` to
+        disable shell exemptions.
     :returns: A policy callable that ASKs when a loop is
         detected.
     """
     window = max(1, window)
     threshold = max(1, threshold)
+    exempt_tool_set = (
+        DEFAULT_LOOP_EXEMPT_TOOLS
+        if exempt_tools is None
+        else frozenset(t for t in exempt_tools if isinstance(t, str))
+    )
+    compiled_shell = tuple(
+        _re.compile(pat)
+        for pat in (
+            DEFAULT_LOOP_EXEMPT_SHELL_PATTERNS
+            if exempt_shell_patterns is None
+            else exempt_shell_patterns
+        )
+        if isinstance(pat, str)
+    )
 
     def evaluate(event: PolicyEvent) -> PolicyResponse:
         """Evaluate whether the current tool call is a repeated loop.
@@ -218,6 +266,13 @@ def detect_loop(window: int = 10, threshold: int = 3) -> PolicyCallable:
 
         tool_name = data.get("name", "")
         arguments = data.get("arguments", {})
+        if tool_name in exempt_tool_set:
+            return _ALLOW
+        if tool_name in _LOOP_SHELL_TOOLS and compiled_shell:
+            cmd = _extract_shell_command(arguments)
+            if cmd is not None and any(rx.match(cmd) for rx in compiled_shell):
+                return _ALLOW
+
         h = _args_hash(tool_name, arguments)
 
         state = event.get("session_state") or {}
