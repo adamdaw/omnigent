@@ -62,9 +62,11 @@ def test_hard_constraints_and_soft_preferences_are_distinct() -> None:
         ("claude-opus-5-5", "agy", "anthropic"),
         # Single-vendor harness fallback when model is omitted.
         (None, "claude-native", "anthropic"),
-        (None, "codex-native", "openai"),
         (None, "antigravity-native", "google"),
-        # Multi-model harness with no model -> unknown vendor (fail closed).
+        # Multi-family / multi-model harnesses with no model -> unknown vendor (fail closed).
+        # Codex supports GPT, GLM, and Kimi, so model-less Codex cannot imply OpenAI.
+        (None, "codex-native", None),
+        (None, "codex", None),
         (None, "pi", None),
         (None, "hermes-native", None),
     ],
@@ -227,6 +229,68 @@ def test_validate_vendor_policy_allowlist_and_denylist() -> None:
     )
     assert validate_routing_decision(harness="pi", model=None, constraints=local_only).ok is False
 
+    # Denylist also fails closed when effective vendor is unknown (multi-model/model-less Codex).
+    assert validate_routing_decision(harness="pi", model=None, constraints=no_claude).ok is False
+    assert (
+        validate_routing_decision(harness="codex-native", model=None, constraints=no_claude).ok
+        is False
+    )
+
+
+def test_model_less_codex_fails_closed_against_glm_implementer() -> None:
+    glm_review = RoutingConstraints(
+        purpose="review",
+        require_cross_vendor_review=True,
+        implementer_model="system.ai.glm-5-2",
+    )
+    # Model-less Codex could default to GLM, so it must fail closed.
+    res_unknown = validate_routing_decision(
+        harness="codex-native", model=None, constraints=glm_review
+    )
+    assert res_unknown.ok is False
+    assert res_unknown.violations[0].constraint == "reviewer_independence"
+    assert "unknown vendor" in res_unknown.error_message()
+
+    # Explicit GPT model on Codex passes against GLM implementer.
+    assert (
+        validate_routing_decision(
+            harness="codex-native", model="gpt-6-astra", constraints=glm_review
+        ).ok
+        is True
+    )
+    # Explicit GLM model on Codex fails against GLM implementer.
+    assert (
+        validate_routing_decision(
+            harness="codex-native", model="system.ai.glm-5-2", constraints=glm_review
+        ).ok
+        is False
+    )
+
+
+def test_from_payload_rejects_malformed_readiness_and_contradictory_implementer() -> None:
+    with pytest.raises(ValueError, match="configured_harnesses"):
+        RoutingConstraints.from_payload({"configured_harnesses": "needs-auth"})
+
+    with pytest.raises(ValueError, match="contradictory implementer identity"):
+        RoutingConstraints.from_payload(
+            {
+                "purpose": "review",
+                "implementer_model": "claude-opus-5-5",
+                "implementer_vendor": "openai",
+            }
+        )
+
+    # Non-contradictory pair succeeds and prefers implementer_model vendor.
+    ok = RoutingConstraints.from_payload(
+        {
+            "purpose": "review",
+            "implementer_model": "claude-opus-5-5",
+            "implementer_vendor": "anthropic",
+        }
+    )
+    assert ok is not None
+    assert ok.resolved_implementer_vendor() == "anthropic"
+
 
 def test_validate_escalation_retry_limits_and_excluded_models() -> None:
     # Default max_same_model_retries=1: 1 prior attempt allows 1 retry; 2 forbids retrying.
@@ -265,6 +329,33 @@ def test_validate_escalation_retry_limits_and_excluded_models() -> None:
             harness="codex-native", model="gpt-6-astra", constraints=zero_retry
         ).ok
         is False
+    )
+
+    # Model-less dispatch fails closed when disallowed_models or exhausted retries are active.
+    assert (
+        validate_routing_decision(harness="codex-native", model=None, constraints=constraints).ok
+        is False
+    )
+    assert (
+        validate_routing_decision(
+            harness="codex-native",
+            model=None,
+            constraints=RoutingConstraints(disallowed_models=frozenset({"gpt-6-astra"})),
+        ).ok
+        is False
+    )
+    assert (
+        validate_routing_decision(harness="codex-native", model=None, constraints=zero_retry).ok
+        is False
+    )
+    # When no model has exceeded max_same_model_retries yet, model=None is not falsely blocked.
+    under_limit = RoutingConstraints(
+        prior_model_attempts={"gpt-6-astra": 1},
+        max_same_model_retries=1,
+    )
+    assert (
+        validate_routing_decision(harness="codex-native", model=None, constraints=under_limit).ok
+        is True
     )
 
 
@@ -503,7 +594,9 @@ async def test_subagent_route_denies_hard_constraint_violations_even_on_fail_ope
     assert decision_explicit.action == "deny"
     assert "reviewer_independence" in decision_explicit.rationale
 
-    # 2. Router unavailable (fail-open) still denies when parent model violates constraint.
+    # 2. Router unavailable (fail-open) with eligible candidates still reaches the
+    # unavailable-router branch and denies because fallback parent_model violates
+    # review independence.
     req_outage = SubagentRouteRequest(
         harness="claude-native",
         task_name="reviewer",
@@ -515,10 +608,48 @@ async def test_subagent_route_denies_hard_constraint_violations_even_on_fail_ope
         "conv_1",
         req_outage,
         caps=FakeCaps(routing_client=None),
-        available_models={"claude-native": ["databricks-claude-sonnet-5"]},
+        available_models={
+            "claude-native": ["databricks-claude-sonnet-5"],
+            "codex-native": ["system.ai.gpt-5-5"],
+        },
+        cross_harness=True,
     )
     assert decision_outage.action == "deny"
-    assert "No eligible worker" in decision_outage.rationale
+    assert "reviewer_independence" in decision_outage.rationale
+
+    # 2b. Fork keeping a violating parent_model is denied instead of bypassing constraints.
+    req_fork_bad = SubagentRouteRequest(
+        harness="claude-native",
+        task_name="reviewer-fork",
+        prompt="review diff",
+        fork=True,
+        parent_model="databricks-claude-sonnet-5",
+        constraints=constraints,
+    )
+    decision_fork_bad = await resolve_subagent_route(
+        "conv_1",
+        req_fork_bad,
+        caps=FakeCaps(routing_client=None),
+    )
+    assert decision_fork_bad.action == "deny"
+    assert "reviewer_independence" in decision_fork_bad.rationale
+
+    # 2c. Fork keeping a compliant cross-vendor parent_model is allowed.
+    req_fork_ok = SubagentRouteRequest(
+        harness="codex-native",
+        task_name="reviewer-fork",
+        prompt="review diff",
+        fork=True,
+        parent_model="gpt-6-astra",
+        constraints=constraints,
+    )
+    decision_fork_ok = await resolve_subagent_route(
+        "conv_1",
+        req_fork_ok,
+        caps=FakeCaps(routing_client=None),
+    )
+    assert decision_fork_ok.action == "allow"
+    assert decision_fork_ok.model == "gpt-6-astra"
 
     # 3. Auto-harness with eligible counterpart allows cross-vendor redirect.
     good_client = FakeRoutingClient(
@@ -671,3 +802,212 @@ async def test_sys_session_send_blocks_same_vendor_review_before_launch() -> Non
         assert json.loads(allowed)["status"] == "launching"
         assert len(created) == 1
         assert created[0]["model_override"] == "gpt-6-astra"
+        # Hard constraints are persisted on the created child's labels so server-side
+        # routing cannot later swap in a forbidden model.
+        from omnigent.runner.subagent_routing import (
+            ROUTING_CONSTRAINTS_LABEL_KEY,
+            parse_routing_constraints_label,
+        )
+
+        persisted_labels = created[0]["labels"]
+        assert ROUTING_CONSTRAINTS_LABEL_KEY in persisted_labels
+        parsed_persisted = parse_routing_constraints_label(persisted_labels)
+        assert parsed_persisted is not None
+        assert parsed_persisted.require_cross_vendor_review is True
+        assert parsed_persisted.implementer_model == "claude-opus-5-5"
+
+
+@pytest.mark.asyncio
+async def test_sys_session_send_rejects_constraints_on_continuation_sends() -> None:
+    spec = SimpleNamespace(
+        sub_agents=[
+            SimpleNamespace(
+                name="claude_code",
+                id="agent_claude",
+                executor=SimpleNamespace(type="omnigent", config={"harness": "claude-native"}),
+            ),
+        ]
+    )
+    posted_events: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            posted_events.append(str(request.url.path))
+            return httpx.Response(202, json={"queued": True})
+        if request.method == "GET" and request.url.path == "/v1/sessions/conv_parent":
+            return httpx.Response(200, json={"agent_id": "agent_parent"})
+        if request.method == "GET" and "child_sessions" in request.url.path:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "conv_existing_idle",
+                            "title": "claude_code:review-idle",
+                            "busy": False,
+                        },
+                        {
+                            "id": "conv_existing_busy",
+                            "title": "claude_code:review-busy",
+                            "busy": True,
+                        },
+                    ],
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(200, json={})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        # 1. By-ID continuation with routing_constraints -> rejected before posting event.
+        err_by_id = await tool_dispatch._execute_subagent_tool(
+            {
+                "session_id": "conv_existing_idle",
+                "args": {
+                    "input": "Review diff",
+                    "purpose": "review",
+                    "routing_constraints": {"implementer_model": "claude-opus-5-5"},
+                },
+            },
+            server_client=client,
+            conversation_id="conv_parent",
+            agent_spec=spec,  # type: ignore[arg-type]
+            session_inbox=asyncio.Queue(),
+        )
+        assert "routing_constraints" in err_by_id
+        assert "first created" in err_by_id
+        assert posted_events == []
+
+        # 2. Named existing idle child -> rejected before posting event.
+        err_idle = await tool_dispatch._execute_subagent_tool(
+            {
+                "agent": "claude_code",
+                "title": "review-idle",
+                "args": {
+                    "input": "Review diff",
+                    "purpose": "review",
+                    "routing_constraints": {"implementer_model": "claude-opus-5-5"},
+                },
+            },
+            server_client=client,
+            conversation_id="conv_parent",
+            agent_spec=spec,  # type: ignore[arg-type]
+            session_inbox=asyncio.Queue(),
+        )
+        assert "routing_constraints" in err_idle
+        assert "first created" in err_idle
+        assert posted_events == []
+
+        # 3. Named existing in-flight/busy child -> rejected before steering into active turn.
+        err_busy = await tool_dispatch._execute_subagent_tool(
+            {
+                "agent": "claude_code",
+                "title": "review-busy",
+                "args": {
+                    "input": "Review diff",
+                    "purpose": "review",
+                    "routing_constraints": {"implementer_model": "claude-opus-5-5"},
+                },
+            },
+            server_client=client,
+            conversation_id="conv_parent",
+            agent_spec=spec,  # type: ignore[arg-type]
+            session_inbox=asyncio.Queue(),
+        )
+        assert "routing_constraints" in err_busy
+        assert "first created" in err_busy
+        assert posted_events == []
+
+
+@pytest.mark.asyncio
+async def test_native_hook_relay_serializes_constraints_and_fails_closed_on_outage(
+    tmp_path: Any,
+) -> None:
+    from omnigent.runner.subagent_routing import (
+        make_server_relay_resolver,
+        start_subagent_router,
+    )
+
+    constraints = RoutingConstraints(
+        purpose="review",
+        require_cross_vendor_review=True,
+        implementer_model="claude-opus-5-5",
+    )
+    req = SubagentRouteRequest(
+        harness="claude-native",
+        task_name="reviewer",
+        prompt="review diff",
+        parent_model="claude-sonnet-5",
+        constraints=constraints,
+    )
+
+    # 1. Relay serializes routing_constraints to the server.
+    captured_bodies: list[dict[str, Any]] = []
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        captured_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "action": "redirect",
+                "harness": "codex-native",
+                "model": "gpt-6-astra",
+                "rationale": "ok",
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(ok_handler), base_url="http://server"
+    ) as ok_client:
+        resolver = make_server_relay_resolver(ok_client)
+        decision = await resolver("conv_1", req)
+
+    assert len(captured_bodies) == 1
+    assert captured_bodies[0]["routing_constraints"]["require_cross_vendor_review"] is True
+    assert captured_bodies[0]["routing_constraints"]["implementer_model"] == "claude-opus-5-5"
+    assert decision.action == "redirect"
+
+    # 2. Server-hop transport failure enforces constraints and denies same-vendor fallback.
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(failing_handler), base_url="http://server"
+    ) as bad_client:
+        bad_resolver = make_server_relay_resolver(bad_client)
+        outage_decision = await bad_resolver("conv_1", req)
+
+    assert outage_decision.action == "deny"
+    assert "reviewer_independence" in outage_decision.rationale
+
+    # 3. Outer loopback endpoint exception/timeout path also denies violating spawns.
+    async def crashing_resolver(session_id: str, route_req: SubagentRouteRequest) -> Any:
+        raise RuntimeError("boom")
+
+    loop = asyncio.get_running_loop()
+    router = start_subagent_router(
+        bridge_dir=tmp_path,
+        session_id="conv_1",
+        resolver=crashing_resolver,
+        loop=loop,
+        request_timeout_s=1.0,
+    )
+    try:
+        async with httpx.AsyncClient() as http_client:
+            resp = await http_client.post(
+                f"{router.url}/v1/sessions/conv_1/route-subagent",
+                headers={"Authorization": f"Bearer {router.token}"},
+                json={
+                    "harness": "claude-native",
+                    "parent_model": "claude-sonnet-5",
+                    "purpose": "review",
+                    "routing_constraints": {"implementer_model": "claude-opus-5-5"},
+                },
+            )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["action"] == "deny"
+        assert "reviewer_independence" in body["rationale"]
+    finally:
+        router.close()

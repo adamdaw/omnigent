@@ -8415,7 +8415,38 @@ async def _forward_event_to_runner(
     _auto_route_failed = False
     # The resolved harness, read back at card-emission time below.
     _auto_harness: str | None = None
+    _session_constraints = None
+    if conv.labels:
+        from omnigent.runner.subagent_routing import parse_routing_constraints_label
+
+        try:
+            _session_constraints = parse_routing_constraints_label(conv.labels)
+        except ValueError as _exc:
+            raise OmnigentError(
+                f"Invalid persisted routing constraints on session: {_exc}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from _exc
+    if _session_constraints is not None and not _session_constraints.is_empty:
+        _constraint_host = await _session_routing_host(conv, host_store)
+        if _constraint_host is None and conv.parent_conversation_id is not None:
+            _constraint_parent = await asyncio.to_thread(
+                conversation_store.get_conversation, conv.parent_conversation_id
+            )
+            if _constraint_parent is not None:
+                _constraint_host = await _session_routing_host(_constraint_parent, host_store)
+        _constraint_readiness = (
+            getattr(_constraint_host, "configured_harnesses", None)
+            if _constraint_host is not None
+            else None
+        )
+        if isinstance(_constraint_readiness, dict):
+            from dataclasses import replace as _dc_replace
+
+            _session_constraints = _dc_replace(
+                _session_constraints, configured_harnesses=_constraint_readiness
+            )
     if conv.harness_override == "auto" and body.type == "message":
+        from omnigent.server.routing_constraints import is_hard_constraint_error
         from omnigent.server.smart_routing import (
             _AUTO_ROUTING_HARNESSES,
             route_session_harness,
@@ -8439,7 +8470,13 @@ async def _forward_event_to_runner(
                 runner_client=runner_client,
                 gateway_backed=_auto_backed,
                 allow_static_fallback=_auto_backed,
+                constraints=_session_constraints,
             )
+            if _auto_model is None and is_hard_constraint_error(_auto_error):
+                raise OmnigentError(
+                    _auto_error or "Hard routing constraint violation.",
+                    code=ErrorCode.INVALID_INPUT,
+                )
             try:
                 # Always clear the "auto" sentinel even when routing
                 # returned no harness (unavailable/failed) so the branch
@@ -8588,6 +8625,8 @@ async def _forward_event_to_runner(
                 # spawnable workers (claude_code/codex/pi) with full model
                 # lists, whereas this child's own leaf catalog is "self"-only
                 # and would force the static fallback (a smaller/different set).
+                from omnigent.server.routing_constraints import is_hard_constraint_error
+
                 _routed_harness, _routed_model, _verdict, _route_err = await route_session_harness(
                     _user_text,
                     session_id=session_id,
@@ -8597,7 +8636,13 @@ async def _forward_event_to_runner(
                     harness_candidates=_child_candidates,
                     gateway_backed=_child_backed,
                     allow_static_fallback=_child_backed,
+                    constraints=_session_constraints,
                 )
+                if _routed_model is None and is_hard_constraint_error(_route_err):
+                    raise OmnigentError(
+                        _route_err or "Hard routing constraint violation.",
+                        code=ErrorCode.INVALID_INPUT,
+                    )
                 if _routed_model is not None:
                     effective_runner_override = _routed_model
                 try:
@@ -8662,6 +8707,19 @@ async def _forward_event_to_runner(
                     _routed_model, _verdict = _unavailable_routing_card(_turn_route_err)
                     _route_failed = True
                 if _routed_model is not None and not _route_failed:
+                    if _session_constraints is not None and not _session_constraints.is_empty:
+                        from omnigent.server.routing_constraints import validate_routing_decision
+
+                        _turn_constraint_check = validate_routing_decision(
+                            harness=_harness,
+                            model=_routed_model,
+                            constraints=_session_constraints,
+                        )
+                        if not _turn_constraint_check.ok:
+                            raise OmnigentError(
+                                _turn_constraint_check.error_message(),
+                                code=ErrorCode.INVALID_INPUT,
+                            )
                     # Whether the session can actually be switched onto the
                     # pick decides everything downstream: an unapplicable
                     # model must not be pinned (the pin disables routing for
@@ -8703,6 +8761,28 @@ async def _forward_event_to_runner(
     _effective_harness = _routed_harness or conv.harness_override
     if _effective_harness is not None and _effective_harness != "auto":
         runner_body["harness_override"] = _effective_harness
+
+    # Final pre-dispatch hard-constraint boundary: regardless of whether routing
+    # ran, fell back on an outage, or was disabled, never forward a message when
+    # the effective (harness, model) violates persisted hard constraints.
+    if _session_constraints is not None and not _session_constraints.is_empty:
+        from omnigent.server.routing_constraints import validate_routing_decision
+
+        _final_harness = (
+            _effective_harness
+            if _effective_harness is not None and _effective_harness != "auto"
+            else _resolve_harness(conv)
+        )
+        _final_check = validate_routing_decision(
+            harness=_final_harness,
+            model=effective_runner_override,
+            constraints=_session_constraints,
+        )
+        if not _final_check.ok:
+            raise OmnigentError(
+                _final_check.error_message(),
+                code=ErrorCode.INVALID_INPUT,
+            )
 
     if persisted_items is None:
         from omnigent.server.session_journal import require_current_workflow_run
@@ -12672,9 +12752,21 @@ async def _resolve_fixed_native_model_routing(
     :raises HTTPException: 404 if ``host_id`` is unknown, 403 if it belongs
         to another user.
     """
+    from omnigent.runner.subagent_routing import parse_routing_constraints_label
+    from omnigent.server.routing_constraints import (
+        is_hard_constraint_error,
+        validate_routing_decision,
+    )
     from omnigent.server.smart_routing import models_in_family, route_session_harness
 
     host = await _routing_host_for_create(body, request, user_id)
+    create_constraints = parse_routing_constraints_label(getattr(body, "labels", None))
+    if create_constraints is not None and not create_constraints.is_empty:
+        readiness = getattr(host, "configured_harnesses", None) if host is not None else None
+        if isinstance(readiness, dict):
+            from dataclasses import replace as _dc_replace
+
+            create_constraints = _dc_replace(create_constraints, configured_harnesses=readiness)
     # Off the gateway the built-in judge answers, and the static table's
     # ``databricks-*`` ids are unreachable — the host's pre-launch catalog is the
     # only provider-accurate candidate source.
@@ -12685,8 +12777,25 @@ async def _resolve_fixed_native_model_routing(
         catalog=await _pre_session_model_catalog(request, host, (harness,)),
         gateway_backed=backed,
         allow_static_fallback=backed,
+        constraints=create_constraints,
     )
+    if model is None and is_hard_constraint_error(error):
+        raise OmnigentError(
+            error or "Hard routing constraint violation.",
+            code=ErrorCode.INVALID_INPUT,
+        )
     if model is None or verdict is None:
+        if create_constraints is not None and not create_constraints.is_empty:
+            fallback_check = validate_routing_decision(
+                harness=harness,
+                model=getattr(body, "model_override", None),
+                constraints=create_constraints,
+            )
+            if not fallback_check.ok:
+                raise OmnigentError(
+                    fallback_check.error_message(),
+                    code=ErrorCode.INVALID_INPUT,
+                )
         return None, None, error or "Routing unavailable; using the harness default model."
     if not models_in_family(harness, [model]):
         # With one harness on offer the seam has nothing to redirect an
@@ -12739,6 +12848,11 @@ async def _resolve_native_smart_routing(
     :raises HTTPException: 404 if ``host_id`` is unknown, 403 if it belongs
         to another user.
     """
+    from omnigent.runner.subagent_routing import parse_routing_constraints_label
+    from omnigent.server.routing_constraints import (
+        is_hard_constraint_error,
+        validate_routing_decision,
+    )
     from omnigent.server.smart_routing import (
         AUTO_NATIVE_ROUTING_HARNESSES,
         models_in_family,
@@ -12746,6 +12860,13 @@ async def _resolve_native_smart_routing(
     )
 
     host = await _routing_host_for_create(body, request, user_id)
+    create_constraints = parse_routing_constraints_label(getattr(body, "labels", None))
+    if create_constraints is not None and not create_constraints.is_empty:
+        readiness = getattr(host, "configured_harnesses", None) if host is not None else None
+        if isinstance(readiness, dict):
+            from dataclasses import replace as _dc_replace
+
+            create_constraints = _dc_replace(create_constraints, configured_harnesses=readiness)
     # Both arms must be gateway-backed before the WORKSPACE router may choose
     # between them: an arm off the gateway cannot run its picks, and the pick is
     # made after the create commits, so there is no safe half-menu. That only
@@ -12772,7 +12893,24 @@ async def _resolve_native_smart_routing(
         catalog=await _pre_session_model_catalog(request, host, candidates),
         gateway_backed=backed,
         allow_static_fallback=backed,
+        constraints=create_constraints,
     )
+    if model is None and is_hard_constraint_error(error):
+        raise OmnigentError(
+            error or "Hard routing constraint violation.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if model is None and create_constraints is not None and not create_constraints.is_empty:
+        fallback_check = validate_routing_decision(
+            harness=candidates[0],
+            model=getattr(body, "model_override", None),
+            constraints=create_constraints,
+        )
+        if not fallback_check.ok:
+            raise OmnigentError(
+                fallback_check.error_message(),
+                code=ErrorCode.INVALID_INPUT,
+            )
     if judge_only:
         kept = native_coding_agent_for_harness(candidates[0])
         kept_name = kept.agent_name if kept is not None else None

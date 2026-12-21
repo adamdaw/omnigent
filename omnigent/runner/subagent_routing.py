@@ -115,10 +115,41 @@ ROUTING_APPLIED_LABEL_KEY = "omnigent.routing.applied"
 #: routable.
 EXPLICIT_MODEL_LABEL_KEY = "omnigent.dispatch.explicit_model"
 
+#: Session label carrying JSON-serialized create-time hard routing constraints
+#: so server-side first-message routing and pre-dispatch checks enforce them.
+ROUTING_CONSTRAINTS_LABEL_KEY = "omnigent.routing.constraints"
+
 
 def has_explicit_model_label(labels: Mapping[str, str] | None) -> bool:
     """Return ``True`` only when ``EXPLICIT_MODEL_LABEL_KEY`` is strictly ``"1"``."""
     return bool(labels) and labels.get(EXPLICIT_MODEL_LABEL_KEY) == "1"
+
+
+def encode_routing_constraints_label(constraints: Any) -> str:
+    """Serialize *constraints* into a compact JSON string for session labels."""
+    return json.dumps(constraints.to_payload(), sort_keys=True, separators=(",", ":"))
+
+
+def parse_routing_constraints_label(labels: Mapping[str, str] | None) -> Any:
+    """Parse ``ROUTING_CONSTRAINTS_LABEL_KEY`` from *labels*, raising on corruption."""
+    if not labels or ROUTING_CONSTRAINTS_LABEL_KEY not in labels:
+        return None
+    raw = labels.get(ROUTING_CONSTRAINTS_LABEL_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} must be a non-empty JSON object"
+        )
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} contains invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} must decode to a JSON object")
+    from omnigent.server.routing_constraints import RoutingConstraints
+
+    return RoutingConstraints.from_payload(parsed)
 
 #: Conversation label fingerprinting the prompt a create-time route scored.
 #: A native Smart Routing create routes the prompt the user typed on the
@@ -1099,11 +1130,12 @@ async def _decide(
     constraints: Any = None,
 ) -> SubagentRouteDecision:
     if req.fork:
-        return SubagentRouteDecision(
+        fork_decision = SubagentRouteDecision(
             action="allow",
             rationale="Fork keeps the parent's model; forks are not routed",
             model=req.parent_model,
         )
+        return _enforce_decision_constraints(req, fork_decision, constraints)
 
     candidates = (
         available_models
@@ -1574,11 +1606,13 @@ def _handler_factory(
                     _awaited(resolver(session_id, req)), loop
                 )
                 decision = future.result(timeout=request_timeout_s)
-            except Exception:  # never wedge the spawn path
+            except Exception:  # never wedge the spawn path; still enforce hard constraints
                 _logger.warning(
                     "route-subagent: resolver failed for session=%s", session_id, exc_info=True
                 )
-                decision = _unavailable_decision("routing endpoint failed")
+                decision = _enforce_decision_constraints(
+                    req, _unavailable_decision("routing endpoint failed"), req.constraints
+                )
             self._send(200, decision.to_payload())
 
         def _read_body(self) -> bytes:
@@ -1623,7 +1657,7 @@ def make_server_relay_resolver(
     """
 
     async def _resolve(session_id: str, req: SubagentRouteRequest) -> SubagentRouteDecision:
-        body = {
+        body: dict[str, Any] = {
             "harness": req.harness,
             "task_name": req.task_name,
             "task_description": req.task_description,
@@ -1632,6 +1666,10 @@ def make_server_relay_resolver(
             "parent_model": req.parent_model,
             "requested_model": req.requested_model,
         }
+        if req.constraints is not None:
+            body["routing_constraints"] = req.constraints.to_payload(
+                include_configured_harnesses=True
+            )
         try:
             resp = await server_client.post(
                 SERVER_ROUTE_PATH.format(session_id=session_id),
@@ -1640,14 +1678,22 @@ def make_server_relay_resolver(
             )
             resp.raise_for_status()
             payload = resp.json()
-        except Exception:  # server hop failures are expected
+        except Exception:  # server hop failures are expected; still enforce hard constraints
             _logger.warning(
                 "route-subagent: server relay failed for session=%s", session_id, exc_info=True
             )
-            return _unavailable_decision("routing server unreachable")
+            return _enforce_decision_constraints(
+                req, _unavailable_decision("routing server unreachable"), req.constraints
+            )
         if not isinstance(payload, dict):
-            return _unavailable_decision("unreadable verdict from routing server")
-        return SubagentRouteDecision.from_payload(payload)
+            return _enforce_decision_constraints(
+                req,
+                _unavailable_decision("unreadable verdict from routing server"),
+                req.constraints,
+            )
+        return _enforce_decision_constraints(
+            req, SubagentRouteDecision.from_payload(payload), req.constraints
+        )
 
     return _resolve
 

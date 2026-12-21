@@ -43,17 +43,16 @@ SOFT_PREFERENCES: frozenset[str] = frozenset(
 
 # Single-vendor harnesses whose default model vendor is known even when no
 # explicit model id is provided. Multi-model harnesses (pi, hermes, opencode,
-# cursor, openai-agents) intentionally have no default vendor here so cross-
-# vendor checks fail closed unless an explicit model id is supplied.
+# cursor, openai-agents) and multi-family Codex harnesses (which run GPT, GLM,
+# and Kimi per ``model_override.is_codex_compatible_model``) intentionally have
+# no default vendor here so cross-vendor and policy checks fail closed unless
+# an explicit model id is supplied.
 _SINGLE_VENDOR_HARNESS_MAP: dict[str, str] = {
     "claude": "anthropic",
     "claude-sdk": "anthropic",
     "claude_sdk": "anthropic",
     "claude-native": "anthropic",
     "native-claude": "anthropic",
-    "codex": "openai",
-    "codex-native": "openai",
-    "native-codex": "openai",
     "antigravity": "google",
     "antigravity-native": "google",
     "native-antigravity": "google",
@@ -282,10 +281,45 @@ class RoutingConstraints:
         )
 
     def resolved_implementer_vendor(self) -> str | None:
-        """Resolve the implementer's canonical vendor family."""
+        """Resolve the implementer's canonical vendor family.
+
+        Prefers ``implementer_model`` when it resolves to a known vendor,
+        falling back to explicit ``implementer_vendor`` and then single-vendor
+        ``implementer_harness``.
+        """
+        model_vendor = model_vendor_family(self.implementer_model)
+        if model_vendor is not None:
+            return model_vendor
         if self.implementer_vendor:
             return normalize_vendor_name(self.implementer_vendor)
-        return model_vendor_family(self.implementer_model, harness=self.implementer_harness)
+        return model_vendor_family(None, harness=self.implementer_harness)
+
+    def to_payload(self, *, include_configured_harnesses: bool = False) -> dict[str, Any]:
+        """Serialize constraints into a JSON-ready payload for relays/labels."""
+        data: dict[str, Any] = {}
+        if self.purpose is not None:
+            data["purpose"] = self.purpose
+        if self.require_cross_vendor_review:
+            data["require_cross_vendor_review"] = True
+        if self.implementer_model is not None:
+            data["implementer_model"] = self.implementer_model
+        if self.implementer_harness is not None:
+            data["implementer_harness"] = self.implementer_harness
+        if self.implementer_vendor is not None:
+            data["implementer_vendor"] = self.implementer_vendor
+        if include_configured_harnesses and self.configured_harnesses is not None:
+            data["configured_harnesses"] = dict(self.configured_harnesses)
+        if self.allowed_vendors is not None:
+            data["allowed_vendors"] = sorted(self.allowed_vendors)
+        if self.disallowed_vendors:
+            data["disallowed_vendors"] = sorted(self.disallowed_vendors)
+        if self.disallowed_models:
+            data["disallowed_models"] = sorted(self.disallowed_models)
+        if self.prior_model_attempts is not None:
+            data["prior_model_attempts"] = dict(self.prior_model_attempts)
+        if self.max_same_model_retries is not None:
+            data["max_same_model_retries"] = self.max_same_model_retries
+        return data
 
     @classmethod
     def from_payload(
@@ -320,6 +354,14 @@ class RoutingConstraints:
         impl_model = _optional_non_empty_str(merged, "implementer_model")
         impl_harness = _optional_non_empty_str(merged, "implementer_harness")
         impl_vendor = _optional_non_empty_str(merged, "implementer_vendor")
+        if impl_model is not None and impl_vendor is not None:
+            model_v = model_vendor_family(impl_model)
+            explicit_v = normalize_vendor_name(impl_vendor)
+            if model_v is not None and explicit_v is not None and model_v != explicit_v:
+                raise ValueError(
+                    f"contradictory implementer identity: 'implementer_model' {impl_model!r} "
+                    f"resolves to vendor {model_v!r} while 'implementer_vendor' is {explicit_v!r}"
+                )
 
         raw_require = merged.get("require_cross_vendor_review")
         if raw_require is None:
@@ -345,9 +387,10 @@ class RoutingConstraints:
                 raise ValueError("'max_same_model_retries' must be >= 0")
             max_retries = raw_max_retries
 
-        readiness = configured_harnesses
-        if readiness is None and isinstance(merged.get("configured_harnesses"), Mapping):
-            readiness = merged["configured_harnesses"]
+        raw_readiness = merged.get("configured_harnesses")
+        if raw_readiness is not None and not isinstance(raw_readiness, Mapping):
+            raise ValueError("'configured_harnesses' must be an object when provided")
+        readiness = configured_harnesses if configured_harnesses is not None else raw_readiness
 
         constraints = cls(
             purpose=purpose,
@@ -420,6 +463,17 @@ class ConstraintViolation:
     message: str
 
 
+CONSTRAINT_VIOLATION_PREFIX = "Routing constraint violation:"
+NO_ELIGIBLE_WORKER_PREFIX = "No eligible worker satisfies hard routing constraints"
+
+
+def is_hard_constraint_error(error: str | None) -> bool:
+    """Return ``True`` when *error* is a hard-constraint rejection rather than an outage."""
+    if not isinstance(error, str) or not error:
+        return False
+    return error.startswith((CONSTRAINT_VIOLATION_PREFIX, NO_ELIGIBLE_WORKER_PREFIX))
+
+
 @dataclass(frozen=True)
 class ConstraintCheckResult:
     """Outcome of validating a candidate or recommendation against hard constraints."""
@@ -433,7 +487,7 @@ class ConstraintCheckResult:
         if self.ok or not self.violations:
             return ""
         parts = [f"[{v.constraint}] {v.message}" for v in self.violations]
-        return "Routing constraint violation: " + "; ".join(parts)
+        return f"{CONSTRAINT_VIOLATION_PREFIX} " + "; ".join(parts)
 
     def to_payload(self) -> list[dict[str, str]]:
         """Serialize violations for JSON tool/API responses."""
@@ -561,33 +615,71 @@ def validate_routing_decision(
                 )
             )
 
-    if constraints.disallowed_vendors and resolved_vendor in constraints.disallowed_vendors:
-        violations.append(
-            ConstraintViolation(
-                "vendor_policy",
-                f"vendor {resolved_vendor!r} (model {model!r}) is disallowed by routing policy.",
+    if constraints.disallowed_vendors:
+        if resolved_vendor is None:
+            violations.append(
+                ConstraintViolation(
+                    "vendor_policy",
+                    f"model {model!r} on harness {harness!r} has an unknown vendor and "
+                    f"cannot be verified against disallowed_vendors="
+                    f"{sorted(constraints.disallowed_vendors)}; specify an explicit model.",
+                )
             )
-        )
+        elif resolved_vendor in constraints.disallowed_vendors:
+            violations.append(
+                ConstraintViolation(
+                    "vendor_policy",
+                    f"vendor {resolved_vendor!r} (model {model!r}) is disallowed "
+                    "by routing policy.",
+                )
+            )
 
-    # 5. Escalation / retry bounds.
-    if model is not None:
-        model_bare = _bare_model_key(model)
-        if constraints.disallowed_models and any(
-            m == model or _bare_model_key(m) == model_bare for m in constraints.disallowed_models
-        ):
+    # 5. Escalation / retry bounds (fail closed when effective model is unknown).
+    if constraints.disallowed_models:
+        if model is None:
             violations.append(
                 ConstraintViolation(
                     "escalation",
-                    f"model {model!r} is excluded by escalation constraints; "
-                    "escalate to a different model.",
+                    f"harness {harness!r} has no explicit model and cannot be verified "
+                    f"against disallowed_models={sorted(constraints.disallowed_models)}; "
+                    "specify an explicit model.",
                 )
             )
-        if constraints.prior_model_attempts:
-            max_retries = (
-                1
-                if constraints.max_same_model_retries is None
-                else constraints.max_same_model_retries
+        else:
+            model_bare = _bare_model_key(model)
+            if any(
+                m == model or _bare_model_key(m) == model_bare
+                for m in constraints.disallowed_models
+            ):
+                violations.append(
+                    ConstraintViolation(
+                        "escalation",
+                        f"model {model!r} is excluded by escalation constraints; "
+                        "escalate to a different model.",
+                    )
+                )
+
+    if constraints.prior_model_attempts:
+        max_retries = (
+            1
+            if constraints.max_same_model_retries is None
+            else constraints.max_same_model_retries
+        )
+        if model is None:
+            exhausted = sorted(
+                m for m, count in constraints.prior_model_attempts.items() if count > max_retries
             )
+            if exhausted:
+                violations.append(
+                    ConstraintViolation(
+                        "escalation",
+                        f"harness {harness!r} has no explicit model and cannot prove it avoids "
+                        f"retry-exhausted model(s) {exhausted} "
+                        f"(max_same_model_retries={max_retries}); specify an explicit model.",
+                    )
+                )
+        else:
+            model_bare = _bare_model_key(model)
             attempts = sum(
                 count
                 for attempted_model, count in constraints.prior_model_attempts.items()

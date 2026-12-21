@@ -523,7 +523,9 @@ def _build_sys_session_send_schema(
                                             "Optional hard routing constraints validated before "
                                             "creating a sub-agent session (cross-vendor review "
                                             "independence, vendor policy, escalation limits). "
-                                            "Violations fail clearly before launch."
+                                            "Violations fail clearly before launch. Applies "
+                                            "only when creating a new session; rejected on "
+                                            "continuation sends."
                                         ),
                                     },
                                 },

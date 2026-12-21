@@ -1911,8 +1911,8 @@ def register_hooks_routes(
                 conversation_store.get_conversation, conv.parent_conversation_id
             )
         if conv is None or not subagent_routing_enabled(conv.subagent_routing_override):
-            # Allowed unchanged, and deliberately not persisted: an
-            # unrouted spawn is not a decision worth a transcript item.
+            # Automatic model selection is off, but caller-supplied hard
+            # constraints must still be enforced before allowing the spawn.
             _logger.info(
                 "route-subagent: subagent routing disabled for session=%s harness=%s",
                 session_id,
@@ -1922,6 +1922,24 @@ def register_hooks_routes(
                 action="allow",
                 rationale="subagent routing disabled for this session",
             )
+            disabled_constraints = route_request.constraints
+            if disabled_constraints is not None and not disabled_constraints.is_empty:
+                from omnigent.runner.subagent_routing import _enforce_decision_constraints
+
+                if conv is not None and conv.host_id:
+                    host_registry = getattr(request.app.state, "host_registry", None)
+                    conn = host_registry.get(conv.host_id) if host_registry is not None else None
+                    hello = getattr(conn, "hello", None) if conn is not None else None
+                    configured = getattr(hello, "configured_harnesses", None)
+                    if isinstance(configured, dict):
+                        from dataclasses import replace as _dc_replace
+
+                        disabled_constraints = _dc_replace(
+                            disabled_constraints, configured_harnesses=configured
+                        )
+                unrouted = _enforce_decision_constraints(
+                    route_request, unrouted, disabled_constraints
+                )
             return Response(
                 content=json.dumps(unrouted.to_payload()),
                 media_type="application/json",
