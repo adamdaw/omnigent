@@ -265,6 +265,13 @@ def test_detect_loop_exemptions_can_be_disabled() -> None:
     """Passing empty exemption lists restores strict counting for all tools."""
     policy = detect_loop(window=10, threshold=3, exempt_tools=[], exempt_shell_patterns=[])
     h_inbox = _args_hash("sys_read_inbox", {})
-    assert policy(tc("sys_read_inbox", {}, _state_with_hashes([h_inbox, h_inbox])))["result"] == "ASK"
+    assert (
+        policy(tc("sys_read_inbox", {}, _state_with_hashes([h_inbox, h_inbox])))["result"] == "ASK"
+    )
     h_sleep = _args_hash("Bash", {"command": "sleep 30"})
-    assert policy(tc("Bash", {"command": "sleep 30"}, _state_with_hashes([h_sleep, h_sleep])))["result"] == "ASK"
+    assert (
+        policy(tc("Bash", {"command": "sleep 30"}, _state_with_hashes([h_sleep, h_sleep])))[
+            "result"
+        ]
+        == "ASK"
+    )
