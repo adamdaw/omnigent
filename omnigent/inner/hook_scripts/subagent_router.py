@@ -382,10 +382,10 @@ _CONSTRAINT_KEYS: tuple[str, ...] = (
 def _has_active_hard_constraints(tool_input: Mapping[str, Any]) -> bool:
     """Return ``True`` when *tool_input* carries any hard routing constraint."""
     merged: dict[str, Any] = dict(tool_input)
-    for nested_key in ("routing_constraints", "constraints"):
-        nested = tool_input.get(nested_key)
-        if nested is None:
-            continue
+    nested = tool_input.get("routing_constraints")
+    if nested is None:
+        nested = tool_input.get("constraints")
+    if nested is not None:
         if not isinstance(nested, Mapping):
             # Malformed constraints must fail closed rather than silently allow.
             return True
@@ -394,7 +394,9 @@ def _has_active_hard_constraints(tool_input: Mapping[str, Any]) -> bool:
     raw_req = merged.get("require_cross_vendor_review")
     if raw_req is True or (raw_req is not None and not isinstance(raw_req, bool)):
         return True
-    if raw_req is None and merged.get("purpose") == "review":
+    raw_purpose = merged.get("purpose")
+    purpose = raw_purpose.strip() if isinstance(raw_purpose, str) else None
+    if raw_req is None and purpose == "review":
         if any(
             isinstance(merged.get(k), str) and str(merged.get(k)).strip()
             for k in ("implementer_model", "implementer_harness", "implementer_vendor")
@@ -964,6 +966,11 @@ def route_pre_tool_use(
                 "could not be reached to verify compliance; refusing unverified spawn."
             )
         return None
+    if has_constraints and decision.get("action") not in ("allow", "rewrite", "redirect", "deny"):
+        return _deny(
+            "Hard routing constraints are active, but the Omnigent routing endpoint "
+            "returned an unreadable decision; refusing unverified spawn."
+        )
     translator = (
         model_translator_factory(bridge_dir or router_dir)
         if model_translator_factory is not None

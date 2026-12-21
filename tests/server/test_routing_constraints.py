@@ -357,13 +357,22 @@ def test_validate_escalation_retry_limits_and_excluded_models() -> None:
         validate_routing_decision(harness="codex-native", model=None, constraints=under_limit).ok
         is True
     )
-    # Equivalent model spellings split across keys must aggregate before checking exhaustion.
+    # Equivalent model spellings split across keys must aggregate before checking exhaustion,
+    # including unknown-vendor model aliases.
     split_aliases = RoutingConstraints(
         prior_model_attempts={"gpt-5.5": 1, "gpt-5-5": 1},
         max_same_model_retries=1,
     )
     assert (
         validate_routing_decision(harness="codex-native", model=None, constraints=split_aliases).ok
+        is False
+    )
+    unknown_aliases = RoutingConstraints(
+        prior_model_attempts={"acme-x1.0": 1, "acme-x1-0": 1},
+        max_same_model_retries=1,
+    )
+    assert (
+        validate_routing_decision(harness="pi", model=None, constraints=unknown_aliases).ok
         is False
     )
 
@@ -474,7 +483,50 @@ def test_inner_subagent_router_hook_forwards_constraints_and_fails_closed(tmp_pa
     assert failed_out is not None
     assert failed_out["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    # 3. Unconstrained spawn still fails open (returns None) on transport failure.
+    # 3. Malformed empty JSON response ({}) fails closed when hard constraints are active.
+    with patch.object(hook_mod, "request_decision", return_value={}):
+        with patch.object(
+            hook_mod,
+            "read_router_endpoint",
+            return_value=hook_mod.RouterEndpoint(
+                url="http://127.0.0.1:1", token="secret", session_id="conv_1"
+            ),
+        ):
+            malformed_out = hook_mod.route_pre_tool_use(
+                payload,
+                harness="claude-native",
+                router_dir=tmp_path,
+                task_keys=("subagent_type",),
+                include_prompt=True,
+                prompt_keys=("prompt",),
+                description_keys=("description",),
+            )
+    assert malformed_out is not None
+    assert malformed_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 4. Whitespace-padded purpose and routing_constraints precedence match server parsing.
+    ws_payload = {
+        "tool_name": "Agent",
+        "tool_input": {
+            "prompt": "Check auth changes",
+            "purpose": " review ",
+            "routing_constraints": {"implementer_model": "claude-opus-5-5"},
+            "constraints": {"require_cross_vendor_review": False},
+        },
+    }
+    ws_out = hook_mod.route_pre_tool_use(
+        ws_payload,
+        harness="claude-native",
+        router_dir=tmp_path / "absent",
+        task_keys=("subagent_type",),
+        include_prompt=True,
+        prompt_keys=("prompt",),
+        description_keys=("description",),
+    )
+    assert ws_out is not None
+    assert ws_out["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 5. Unconstrained spawn still fails open (returns None) on transport failure.
     unconstrained = {"tool_name": "Agent", "tool_input": {"prompt": "explore repo"}}
     with patch.object(hook_mod, "request_decision", return_value=None):
         with patch.object(

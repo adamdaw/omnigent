@@ -428,10 +428,12 @@ async def test_native_terminal_dispatch_enforces_persisted_constraints(
     assert refreshed is not None
     assert refreshed.model_override == "system.ai.gpt-5-5"
 
-    # Routing-disabled native delivery also rejects a violating model_override before forwarding.
-    bad_body = SessionEventInput(
+    # Routing-disabled native delivery validates the actual current model (conv.model_override),
+    # not an unapplied body.model_override that _forward_native_terminal_message ignores.
+    child_prohibited = conv_store.update_conversation(child.id, model_override="system.ai.gpt-5-4")
+    masked_body = SessionEventInput(
         type="message",
-        model_override="system.ai.gpt-5-4",
+        model_override="system.ai.gpt-5-5",
         data={"role": "user", "content": [{"type": "input_text", "text": "review diff"}]},
     )
     conv_store.update_conversation(_parent["id"], subagent_routing_override="off")
@@ -449,9 +451,9 @@ async def test_native_terminal_dispatch_enforces_persisted_constraints(
         ):
             with pytest.raises(OmnigentError, match="Routing constraint violation"):
                 await orchestration_module._dispatch_session_event_to_runner_impl(
-                    child.id,
-                    child,
-                    bad_body,
+                    child_prohibited.id,
+                    child_prohibited,
+                    masked_body,
                     conv_store,
                     runner_client,
                     agent_name=None,
@@ -461,6 +463,52 @@ async def test_native_terminal_dispatch_enforces_persisted_constraints(
                 )
     assert native_forwards == []
     assert orchestration_module.pending_inputs.snapshot_for(child.id) == []
+
+
+async def test_route_turn_http_enforces_persisted_constraints(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    agent = await create_test_agent(client, name="ws2-route-turn-constraints")
+    constraints = RoutingConstraints(disallowed_models=frozenset({"system.ai.gpt-5-4"}))
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "harness_override": "codex-native",
+            "model_override": "system.ai.gpt-5-5",
+            "cost_control_mode_override": "on",
+            "labels": {
+                ROUTING_CONSTRAINTS_LABEL_KEY: encode_routing_constraints_label(constraints)
+            },
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    session_id = resp.json()["id"]
+
+    # Rogue router returns excluded gpt-5-4 on bare-launch first TUI prompt -> denied, not pinned.
+    rogue_client = FakeRoutingClient(
+        RoutingResult(model="system.ai.gpt-5-4", rationale="cheaper", harness="codex-native")
+    )
+    caps = FakeCaps(routing_client=rogue_client)
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        hook_resp = await client.post(
+            f"/v1/sessions/{session_id}/hooks/route-turn",
+            json={
+                "harness": "codex-native",
+                "prompt": "review auth changes",
+                "model": "system.ai.gpt-5-5",
+            },
+        )
+    assert hook_resp.status_code == 200, hook_resp.text
+    body = hook_resp.json()
+    assert body["action"] == "deny"
+    assert "Routing constraint violation" in body["rationale"]
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    refreshed = conv_store.get_conversation(session_id)
+    assert refreshed is not None
+    assert refreshed.model_override == "system.ai.gpt-5-5"
 
 
 async def test_native_smart_routing_create_ungatewayed_early_return_enforces_constraints() -> None:

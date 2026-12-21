@@ -2104,6 +2104,31 @@ def register_hooks_routes(
             else True
         )
 
+        turn_constraints = None
+        if conv is not None and conv.labels:
+            from omnigent.runner.subagent_routing import parse_routing_constraints_label
+
+            try:
+                turn_constraints = parse_routing_constraints_label(conv.labels)
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"Invalid persisted routing constraints on session: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+        if turn_constraints is not None and not turn_constraints.is_empty and conv is not None:
+            host_id = conv.host_id or (parent.host_id if parent is not None else None)
+            if host_id:
+                host_registry = getattr(request.app.state, "host_registry", None)
+                conn = host_registry.get(host_id) if host_registry is not None else None
+                hello = getattr(conn, "hello", None) if conn is not None else None
+                configured = getattr(hello, "configured_harnesses", None)
+                if isinstance(configured, dict):
+                    from dataclasses import replace as _dc_replace
+
+                    turn_constraints = _dc_replace(
+                        turn_constraints, configured_harnesses=configured
+                    )
+
         async def _route(
             harness: str | None, prompt: str
         ) -> tuple[str | None, dict[str, Any] | None]:
@@ -2115,6 +2140,7 @@ def register_hooks_routes(
                 catalog=catalog,
                 gateway_backed=turn_gateway_backed,
                 allow_static_fallback=turn_gateway_backed,
+                constraints=turn_constraints,
             )
 
         async def _pin(model: str) -> bool:
@@ -2193,6 +2219,7 @@ def register_hooks_routes(
             pin=_pin,
             persist=_persist,
             record_decline=_record_decline,
+            constraints=turn_constraints,
         )
         _logger.info(
             "route-turn: session=%s harness=%s live_model=%s pinned=%s action=%s model=%s",

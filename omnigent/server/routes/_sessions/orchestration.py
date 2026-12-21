@@ -9711,11 +9711,7 @@ async def _dispatch_session_event_to_runner_impl(
                 _effective_native_model = (
                     _native_routed_model
                     if _native_applied_model is not None
-                    else (
-                        body.model_override
-                        if body.model_override is not None
-                        else conv.model_override
-                    )
+                    else conv.model_override
                 )
                 _native_final_check = validate_routing_decision(
                     harness=native_harness or _resolve_harness(conv),

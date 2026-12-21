@@ -1497,6 +1497,16 @@ def _main_route_turn(argv: list[str]) -> int:
     decision = _route_turn_post(url, endpoint.token, body, HOOK_REQUEST_TIMEOUT_S)
     if decision is None:
         return 0
+    if decision.get("action") == "deny":
+        rationale = decision.get("rationale")
+        reason = (
+            rationale
+            if isinstance(rationale, str) and rationale
+            else "Blocked by hard routing constraints."
+        )
+        sys.stdout.write(json.dumps({"decision": "block", "reason": reason}))
+        sys.stdout.flush()
+        return 0
     model = decision.get("model")
     if decision.get("action") != "route" or not isinstance(model, str) or not model:
         if decision.get("terminal"):

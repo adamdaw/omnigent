@@ -314,7 +314,7 @@ class TurnRouteDecision:
     :param decision_id: Identity shared by the response and the chip.
     """
 
-    action: Literal["route", "allow"]
+    action: Literal["route", "allow", "deny"]
     rationale: str
     model: str | None = None
     terminal: bool = False
@@ -340,16 +340,20 @@ class TurnRouteDecision:
         :param payload: Decoded JSON response from the server route.
         :returns: Parsed decision; an unknown action degrades to
             ``"allow"``, and a ``"route"`` with no model does too — the
-            hook has nothing to switch to.
+            hook has nothing to switch to. ``"deny"`` is preserved verbatim.
         """
         action = payload.get("action")
         model = _opt_str(payload.get("model"))
-        if action != "route" or model is None:
-            action = "allow"
+        if action == "deny":
+            resolved_action: Literal["route", "allow", "deny"] = "deny"
+        elif action == "route" and model is not None:
+            resolved_action = "route"
+        else:
+            resolved_action = "allow"
         rationale = payload.get("rationale")
         decision_id = payload.get("decision_id")
         return cls(
-            action=action,
+            action=resolved_action,
             rationale=rationale if isinstance(rationale, str) else "",
             model=model,
             terminal=bool(payload.get("terminal")),
@@ -574,6 +578,7 @@ async def resolve_turn_route(
     pin: Callable[[str], Awaitable[bool]] | None = None,
     persist: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
     record_decline: Callable[[str], Awaitable[None]] | None = None,
+    constraints: Any = None,
 ) -> TurnRouteDecision:
     """Decide what happens to one submitted prompt.
 
@@ -608,11 +613,60 @@ async def resolve_turn_route(
     :returns: The verdict the hook enforces.
     """
     from omnigent.models.codex_model_vocabulary import comparable_model_id
+    from omnigent.runner.subagent_routing import parse_routing_constraints_label
+    from omnigent.server.routing_constraints import (
+        HardRoutingConstraintError,
+        validate_routing_decision,
+    )
 
     if conv is None:
         return _allow("session not found")
+    active_constraints = constraints
+    if active_constraints is None and getattr(conv, "labels", None):
+        try:
+            active_constraints = parse_routing_constraints_label(conv.labels)
+        except ValueError as exc:
+            return TurnRouteDecision(
+                action="deny",
+                rationale=f"Invalid persisted routing constraints on session: {exc}",
+                terminal=False,
+            )
+
+    def _enforce_turn_decision(
+        decision: TurnRouteDecision, *, candidate_model: str | None = None
+    ) -> TurnRouteDecision:
+        if (
+            active_constraints is None
+            or active_constraints.is_empty
+            or decision.action == "deny"
+        ):
+            return decision
+        eff_model = (
+            candidate_model
+            if candidate_model is not None
+            else (
+                decision.model
+                or req.model
+                or getattr(conv, "model_override", None)
+            )
+        )
+        check = validate_routing_decision(
+            harness=req.harness,
+            model=eff_model,
+            constraints=active_constraints,
+        )
+        if check.ok:
+            return decision
+        return TurnRouteDecision(
+            action="deny",
+            rationale=check.error_message(),
+            terminal=False,
+        )
+
     if already_routed(conv):
-        return _allow("this session already has a routing decision", terminal=True)
+        return _enforce_turn_decision(
+            _allow("this session already has a routing decision", terminal=True)
+        )
     if not routing_enabled(
         getattr(conv, "cost_control_mode_override", None),
         parent_cost_control_mode=getattr(parent, "cost_control_mode_override", None),
@@ -625,7 +679,9 @@ async def resolve_turn_route(
         # and back on again before the FIRST prompt no longer routes that
         # prompt in the TUI; the composer gate and create-time path are
         # unaffected.
-        return _allow("smart routing is off for this session", terminal=True)
+        return _enforce_turn_decision(
+            _allow("smart routing is off for this session", terminal=True)
+        )
     if out_of_parent_family(conv, parent, parent_harness, req.harness):
         # Non-terminal: the parent's subagent-routing switch is togglable, and
         # a pane this fires for is not supposed to exist at all (the create
@@ -637,7 +693,9 @@ async def resolve_turn_route(
             session_id,
             req.harness,
         )
-        return _allow("this session's parent routes only its own model family")
+        return _enforce_turn_decision(
+            _allow("this session's parent routes only its own model family")
+        )
     if create_route_covers_prompt(conv, req.prompt) and (
         reuse_create_route is None or await reuse_create_route()
     ):
@@ -649,11 +707,21 @@ async def resolve_turn_route(
             "route-turn: session=%s reuses the create-time decision for this prompt",
             session_id,
         )
-        return _allow("this session was routed at create on this prompt", terminal=True)
+        return _enforce_turn_decision(
+            _allow("this session was routed at create on this prompt", terminal=True)
+        )
 
     try:
         model, verdict = await route_turn(req.harness, req.prompt[:_PROMPT_CAP])
-    except Exception as exc:  # a router outage must never block a turn
+    except HardRoutingConstraintError as exc:
+        _logger.info(
+            "route-turn: hard routing constraint violation for session=%s: %s",
+            session_id,
+            exc,
+        )
+        await _record_turn_decline(record_decline, str(exc), session_id)
+        return TurnRouteDecision(action="deny", rationale=str(exc), terminal=False)
+    except Exception as exc:  # a router outage must never block an unconstrained turn
         _logger.warning(
             "route-turn: router call failed for session=%s; allowing unrouted",
             session_id,
@@ -662,7 +730,7 @@ async def resolve_turn_route(
         await _record_turn_decline(
             record_decline, f"Routing call failed: {type(exc).__name__}", session_id
         )
-        return _allow("routing unavailable (router call failed)")
+        return _enforce_turn_decision(_allow("routing unavailable (router call failed)"))
     if not model or verdict is None:
         _logger.info(
             "route-turn: no verdict for session=%s harness=%s; allowing unrouted",
@@ -672,7 +740,20 @@ async def resolve_turn_route(
         await _record_turn_decline(
             record_decline, "Routing unavailable (router returned no verdict)", session_id
         )
-        return _allow("routing unavailable (no verdict)")
+        return _enforce_turn_decision(_allow("routing unavailable (no verdict)"))
+    if active_constraints is not None and not active_constraints.is_empty:
+        pick_check = validate_routing_decision(
+            harness=req.harness,
+            model=model,
+            constraints=active_constraints,
+        )
+        if not pick_check.ok:
+            await _record_turn_decline(record_decline, pick_check.error_message(), session_id)
+            return TurnRouteDecision(
+                action="deny",
+                rationale=pick_check.error_message(),
+                terminal=False,
+            )
     # Spelling-insensitive: codex reports its live model as a dotted slug
     # (``gpt-5.6-luna``) where the catalog writes dashes and a prefix
     # (``databricks-gpt-5-6-luna``), and claude reports whatever the picker
@@ -690,7 +771,9 @@ async def resolve_turn_route(
     # the route-once gate reads, so a no-op that skipped them would re-route
     # on the next prompt.
     if pin is not None and not await pin(model):
-        return _allow("routing unavailable (could not pin the routed model)")
+        return _enforce_turn_decision(
+            _allow("routing unavailable (could not pin the routed model)")
+        )
     if persist is not None:
         try:
             await persist(model, verdict)

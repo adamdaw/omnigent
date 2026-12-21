@@ -332,6 +332,16 @@ def _main_route_turn(argv: list[str]) -> int:
         # holds the bearer token, and this trace is world-readable stderr.
         trace_turn_routing(bridge_dir, "fail-open", "no verdict from the turn router")
         return 0
+    if decision.get("action") == "deny":
+        rationale = decision.get("rationale")
+        reason = (
+            rationale
+            if isinstance(rationale, str) and rationale
+            else "Blocked by hard routing constraints."
+        )
+        trace_turn_routing(bridge_dir, "deny", reason)
+        sys.stdout.write(json.dumps({"decision": "block", "reason": reason}))
+        return 0
     model = decision.get("model")
     if decision.get("action") != "route" or not isinstance(model, str) or not model:
         rationale = decision.get("rationale")
