@@ -1482,7 +1482,7 @@ def _main_route_turn(argv: list[str]) -> int:
     # scoped to a session: a ``/clear`` rotation hands this same bridge dir to
     # a NEW conversation, whose first message must still be able to route.
     # Still zero network on the fast path.
-    if turn_routing_marker_present(bridge_dir, session_id):
+    if turn_routing_marker_present(bridge_dir, session_id, honor_fast_skip=True):
         return 0
 
     body = {
@@ -1550,6 +1550,7 @@ def _write_turn_routing_marker(
         bridge_dir,
         session_id=session_id,
         decision_id=decision_id if isinstance(decision_id, str) else None,
+        constrained=bool(decision.get("constrained")),
     ):
         return True
     print(

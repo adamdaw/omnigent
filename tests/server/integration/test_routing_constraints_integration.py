@@ -510,6 +510,66 @@ async def test_route_turn_http_enforces_persisted_constraints(
     assert refreshed is not None
     assert refreshed.model_override == "system.ai.gpt-5-5"
 
+    # Subsequent turn on an already-routed constrained session stays non-terminal and
+    # still denies if the user manually switched the live TUI to a prohibited model.
+    from omnigent.runner.subagent_routing import ROUTING_DECISION_LABEL_KEY
+    from omnigent.runner.turn_routing import TurnRouteRequest, make_server_relay_resolver
+
+    conv_store.set_labels(session_id, {ROUTING_DECISION_LABEL_KEY: "dec_initial"})
+    ok_turn = await client.post(
+        f"/v1/sessions/{session_id}/hooks/route-turn",
+        json={
+            "harness": "codex-native",
+            "prompt": "second prompt on allowed model",
+            "model": "system.ai.gpt-5-5",
+        },
+    )
+    assert ok_turn.status_code == 200
+    assert ok_turn.json()["action"] == "allow"
+    assert ok_turn.json()["terminal"] is False
+    assert ok_turn.json()["constrained"] is True
+
+    switched_bad = await client.post(
+        f"/v1/sessions/{session_id}/hooks/route-turn",
+        json={
+            "harness": "codex-native",
+            "prompt": "second prompt after manual /model switch",
+            "model": "system.ai.gpt-5-4",
+        },
+    )
+    assert switched_bad.status_code == 200
+    assert switched_bad.json()["action"] == "deny"
+
+    # Malformed persisted constraint label returns HTTP 200 action="deny" and survives
+    # the runner relay verbatim (never degraded to allow).
+    conv_store.set_labels(session_id, {ROUTING_CONSTRAINTS_LABEL_KEY: "{corrupt-json"})
+    malformed_resp = await client.post(
+        f"/v1/sessions/{session_id}/hooks/route-turn",
+        json={
+            "harness": "codex-native",
+            "prompt": "turn on corrupt constraints",
+            "model": "system.ai.gpt-5-5",
+        },
+    )
+    assert malformed_resp.status_code == 200
+    assert malformed_resp.json()["action"] == "deny"
+
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        relay = make_server_relay_resolver(client, bridge_dir=Path(tmpdir), harness="codex-native")
+        relayed = await relay(
+            session_id,
+            TurnRouteRequest(
+                harness="codex-native",
+                prompt="turn through relay on corrupt constraints",
+                model="system.ai.gpt-5-5",
+            ),
+        )
+    assert relayed.action == "deny"
+    assert "Invalid persisted routing constraints" in relayed.rationale
+
 
 async def test_native_smart_routing_create_ungatewayed_early_return_enforces_constraints() -> None:
     from types import SimpleNamespace

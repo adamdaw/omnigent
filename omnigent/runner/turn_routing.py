@@ -319,19 +319,23 @@ class TurnRouteDecision:
     model: str | None = None
     terminal: bool = False
     decision_id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    constrained: bool = False
 
     def to_payload(self) -> dict[str, Any]:
         """Serialize to the response shape the hook reads.
 
         :returns: JSON-ready response body.
         """
-        return {
+        payload: dict[str, Any] = {
             "action": self.action,
             "model": self.model,
             "rationale": self.rationale,
             "terminal": self.terminal,
             "decision_id": self.decision_id,
         }
+        if self.constrained:
+            payload["constrained"] = True
+        return payload
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> TurnRouteDecision:
@@ -358,6 +362,7 @@ class TurnRouteDecision:
             model=model,
             terminal=bool(payload.get("terminal")),
             decision_id=decision_id if isinstance(decision_id, str) else str(uuid.uuid4()),
+            constrained=bool(payload.get("constrained")),
         )
 
 
@@ -373,6 +378,7 @@ def write_turn_routing_marker(
     *,
     session_id: str,
     decision_id: str | None = None,
+    constrained: bool = False,
 ) -> bool:
     """Record that *session_id*'s route-turn hook has had its one answer.
 
@@ -383,11 +389,20 @@ def write_turn_routing_marker(
     :param bridge_dir: Session bridge directory.
     :param session_id: Session the verdict belongs to.
     :param decision_id: Verdict identity, for diagnosing a stale marker.
+    :param constrained: When ``True``, marks the session as carrying active
+        hard routing constraints so subsequent prompts do not fast-skip
+        server validation even after the initial route-replay completes.
     :returns: ``True`` when the marker is on disk. A marker that cannot be
         written must stop the hook from blocking — it is the runner's "you
         owe this prompt a replay" handshake.
     """
-    body = {"session_id": session_id, "decision_id": decision_id, "at": time.time()}
+    body: dict[str, Any] = {
+        "session_id": session_id,
+        "decision_id": decision_id,
+        "at": time.time(),
+    }
+    if constrained:
+        body["constrained"] = True
     try:
         (bridge_dir / MARKER_FILE).write_text(json.dumps(body), encoding="utf-8")
     except OSError:
@@ -409,7 +424,12 @@ def turn_routing_marker_session(bridge_dir: Path) -> str | None:
     return _opt_str(raw.get("session_id")) if isinstance(raw, dict) else None
 
 
-def turn_routing_marker_present(bridge_dir: Path, session_id: str) -> bool:
+def turn_routing_marker_present(
+    bridge_dir: Path,
+    session_id: str,
+    *,
+    honor_fast_skip: bool = False,
+) -> bool:
     """Report whether *session_id*'s own block marker is on disk.
 
     A marker naming a different session reads as ABSENT — that is the whole
@@ -419,15 +439,24 @@ def turn_routing_marker_present(bridge_dir: Path, session_id: str) -> bool:
     fast-skip on a verdict that was never theirs, and attribute the routing
     it never got to the old session id.
 
-    Reading a stale marker as absent cannot regress route-once: the
-    authoritative gate is the server's routing-decision label
-    (:func:`already_routed`), and this file only ever saves a round trip.
+    When *honor_fast_skip* is ``True`` (hook fast-skip checks), a marker
+    carrying ``constrained: true`` reads as absent so subsequent TUI prompts
+    still validate live model compliance on the server.
 
     :param bridge_dir: Session bridge directory.
     :param session_id: Session asking.
+    :param honor_fast_skip: Whether to treat constrained markers as absent.
     :returns: ``True`` only when the marker names *session_id*.
     """
-    return turn_routing_marker_session(bridge_dir) == session_id
+    try:
+        raw = json.loads((bridge_dir / MARKER_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(raw, dict) or _opt_str(raw.get("session_id")) != session_id:
+        return False
+    if honor_fast_skip and raw.get("constrained") is True:
+        return False
+    return True
 
 
 def _allow(reason: str, *, terminal: bool = False) -> TurnRouteDecision:
@@ -632,14 +661,12 @@ async def resolve_turn_route(
                 terminal=False,
             )
 
+    is_constrained = active_constraints is not None and not active_constraints.is_empty
+
     def _enforce_turn_decision(
         decision: TurnRouteDecision, *, candidate_model: str | None = None
     ) -> TurnRouteDecision:
-        if (
-            active_constraints is None
-            or active_constraints.is_empty
-            or decision.action == "deny"
-        ):
+        if not is_constrained or decision.action == "deny":
             return decision
         eff_model = (
             candidate_model
@@ -656,11 +683,21 @@ async def resolve_turn_route(
             constraints=active_constraints,
         )
         if check.ok:
-            return decision
+            # Keep constrained sessions non-terminal so hooks never write a
+            # fast-skip marker that would bypass subsequent live model switches.
+            return TurnRouteDecision(
+                action=decision.action,
+                rationale=decision.rationale,
+                model=decision.model,
+                terminal=False,
+                decision_id=decision.decision_id,
+                constrained=True,
+            )
         return TurnRouteDecision(
             action="deny",
             rationale=check.error_message(),
             terminal=False,
+            constrained=True,
         )
 
     if already_routed(conv):
@@ -781,12 +818,15 @@ async def resolve_turn_route(
             _logger.exception("route-turn: decision persist failed for session=%s", session_id)
     rationale = verdict.get("rationale")
     return TurnRouteDecision(
-        # A no-op verdict must be terminal AND unblocking: there is nothing to
-        # switch and nothing to replay, so the hook fast-paths on it.
+        # A no-op verdict must be terminal AND unblocking for unconstrained
+        # sessions: there is nothing to switch and nothing to replay, so the
+        # hook fast-paths on it. Constrained sessions stay non-terminal so
+        # later manual TUI model switches remain validated.
         action="allow" if already_on_model else "route",
         rationale=rationale if isinstance(rationale, str) and rationale else f"Routed to {model}",
         model=model,
-        terminal=True,
+        terminal=not is_constrained,
+        constrained=is_constrained,
     )
 
 

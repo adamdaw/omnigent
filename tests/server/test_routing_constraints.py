@@ -548,6 +548,105 @@ def test_inner_subagent_router_hook_forwards_constraints_and_fails_closed(tmp_pa
     assert open_out is None
 
 
+def test_turn_route_decision_deny_and_native_hooks_block(tmp_path: Any, capsys: Any) -> None:
+    from omnigent.harnesses.claude_native import hook as claude_hook
+    from omnigent.harnesses.codex_native import hook as codex_hook
+    from omnigent.inner.hook_scripts.subagent_router import RouterEndpoint
+    from omnigent.runner.turn_routing import (
+        TurnRouteDecision,
+        turn_routing_marker_present,
+        write_turn_routing_marker,
+    )
+
+    # 1. TurnRouteDecision preserves action="deny" and constrained=True through payload round-trip.
+    denied = TurnRouteDecision(
+        action="deny",
+        rationale="Routing constraint violation: disallowed",
+        terminal=False,
+        constrained=True,
+    )
+    parsed = TurnRouteDecision.from_payload(denied.to_payload())
+    assert parsed.action == "deny"
+    assert parsed.constrained is True
+    assert "disallowed" in parsed.rationale
+
+    # 2. Constrained marker still signals replay presence, but never fast-skips hooks.
+    assert write_turn_routing_marker(
+        tmp_path, session_id="conv_1", decision_id="d1", constrained=True
+    )
+    assert turn_routing_marker_present(tmp_path, "conv_1") is True
+    assert turn_routing_marker_present(tmp_path, "conv_1", honor_fast_skip=True) is False
+
+    import io
+
+    # 3. Claude route-turn hook emits blocking JSON on action="deny".
+    fake_ep = RouterEndpoint(url="http://127.0.0.1:1", token="tok", session_id="conv_1")
+    with (
+        patch(
+            "sys.stdin",
+            io.StringIO(json.dumps({"prompt": "run prohibited turn", "model": "claude-sonnet-5"})),
+        ),
+        patch(
+            "omnigent.inner.hook_scripts.subagent_router.read_router_endpoint",
+            return_value=fake_ep,
+        ),
+        patch.object(claude_hook, "_route_turn_post", return_value=denied.to_payload()),
+    ):
+        rc = claude_hook._main_route_turn(
+            ["--bridge-dir", str(tmp_path), "--harness", "claude-native"]
+        )
+    assert rc == 0
+    claude_out = json.loads(capsys.readouterr().out)
+    assert claude_out["decision"] == "block"
+    assert "disallowed" in claude_out["reason"]
+
+    # 4. Codex route-turn hook blocks on action="deny" AND on failed model switch when constrained.
+    with (
+        patch(
+            "sys.stdin",
+            io.StringIO(json.dumps({"prompt": "run prohibited turn", "model": "gpt-5-4"})),
+        ),
+        patch(
+            "omnigent.inner.hook_scripts.subagent_router.read_router_endpoint",
+            return_value=fake_ep,
+        ),
+        patch.object(codex_hook, "_post_json", return_value=denied.to_payload()),
+    ):
+        rc = codex_hook._main_route_turn(
+            ["--bridge-dir", str(tmp_path), "--harness", "codex-native"]
+        )
+    assert rc == 0
+    codex_deny = json.loads(capsys.readouterr().out)
+    assert codex_deny["decision"] == "block"
+
+    routed_constrained = TurnRouteDecision(
+        action="route",
+        model="gpt-5-5",
+        rationale="compliant",
+        terminal=False,
+        constrained=True,
+    )
+    with (
+        patch(
+            "sys.stdin",
+            io.StringIO(json.dumps({"prompt": "review diff", "model": "gpt-5-4"})),
+        ),
+        patch(
+            "omnigent.inner.hook_scripts.subagent_router.read_router_endpoint",
+            return_value=fake_ep,
+        ),
+        patch.object(codex_hook, "_post_json", return_value=routed_constrained.to_payload()),
+        patch.object(codex_hook, "_apply_thread_model", return_value="switch failed"),
+    ):
+        rc = codex_hook._main_route_turn(
+            ["--bridge-dir", str(tmp_path), "--harness", "codex-native"]
+        )
+    assert rc == 0
+    codex_fail_switch = json.loads(capsys.readouterr().out)
+    assert codex_fail_switch["decision"] == "block"
+    assert "switch failed" in codex_fail_switch["reason"]
+
+
 def test_filter_eligible_candidates_surfaces_actionable_reasons_when_empty() -> None:
     candidates = {
         "claude-native": ["claude-opus-5-5"],

@@ -2111,10 +2111,21 @@ def register_hooks_routes(
             try:
                 turn_constraints = parse_routing_constraints_label(conv.labels)
             except ValueError as exc:
-                raise OmnigentError(
-                    f"Invalid persisted routing constraints on session: {exc}",
-                    code=ErrorCode.INVALID_INPUT,
-                ) from exc
+                # Return HTTP 200 action="deny" (not HTTP 400) so the runner
+                # relay preserves the denial rather than treating an HTTP error
+                # as a fail-open transport outage.
+                from omnigent.runner.turn_routing import TurnRouteDecision
+
+                denied = TurnRouteDecision(
+                    action="deny",
+                    rationale=f"Invalid persisted routing constraints on session: {exc}",
+                    terminal=False,
+                    constrained=True,
+                )
+                return Response(
+                    content=json.dumps(denied.to_payload()),
+                    media_type="application/json",
+                )
         if turn_constraints is not None and not turn_constraints.is_empty and conv is not None:
             host_id = conv.host_id or (parent.host_id if parent is not None else None)
             if host_id:
