@@ -224,3 +224,54 @@ def test_args_hash_different_args() -> None:
     h1 = _args_hash("tool", {"x": 1})
     h2 = _args_hash("tool", {"x": 2})
     assert h1 != h2
+
+
+# ── Expected waiting/polling exemptions ────────────────────────────────────
+
+
+def test_detect_loop_exempts_polling_tools_by_default() -> None:
+    """Orchestrator polling (sys_read_inbox, get_goal) does not trip loop ASK."""
+    policy = detect_loop(window=10, threshold=3)
+    for tool_name in ("sys_read_inbox", "get_goal"):
+        state: dict = {}
+        for _ in range(5):
+            result = policy(tc(tool_name, {"limit": 10}, state))
+            assert result["result"] == "ALLOW"
+            assert "state_updates" not in result
+
+
+def test_detect_loop_exempts_pure_sleep_and_clocksleep_waits() -> None:
+    """Pure sleep/clocksleep shell commands are exempt; compound commands are not."""
+    policy = detect_loop(window=10, threshold=3)
+    for tool_name, cmd in (
+        ("Bash", "sleep 30"),
+        ("shell", "  clocksleep 60  "),
+        ("sys_os_shell", "sleep 5s"),
+    ):
+        state: dict = {}
+        for _ in range(5):
+            result = policy(tc(tool_name, {"command": cmd}, state))
+            assert result["result"] == "ALLOW"
+            assert "state_updates" not in result
+
+    # Compound shell commands that merely start with sleep must NOT be exempt.
+    compound = {"command": "sleep 5 && curl http://example.com"}
+    h = _args_hash("Bash", compound)
+    result = policy(tc("Bash", compound, _state_with_hashes([h, h])))
+    assert result["result"] == "ASK"
+
+
+def test_detect_loop_exemptions_can_be_disabled() -> None:
+    """Passing empty exemption lists restores strict counting for all tools."""
+    policy = detect_loop(window=10, threshold=3, exempt_tools=[], exempt_shell_patterns=[])
+    h_inbox = _args_hash("sys_read_inbox", {})
+    assert (
+        policy(tc("sys_read_inbox", {}, _state_with_hashes([h_inbox, h_inbox])))["result"] == "ASK"
+    )
+    h_sleep = _args_hash("Bash", {"command": "sleep 30"})
+    assert (
+        policy(tc("Bash", {"command": "sleep 30"}, _state_with_hashes([h_sleep, h_sleep])))[
+            "result"
+        ]
+        == "ASK"
+    )
