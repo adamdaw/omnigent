@@ -671,11 +671,7 @@ async def resolve_turn_route(
         eff_model = (
             candidate_model
             if candidate_model is not None
-            else (
-                decision.model
-                or req.model
-                or getattr(conv, "model_override", None)
-            )
+            else (decision.model or req.model or getattr(conv, "model_override", None))
         )
         check = validate_routing_decision(
             harness=req.harness,

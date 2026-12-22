@@ -145,9 +145,7 @@ async def test_child_routing_no_eligible_worker_aborts_instead_of_falling_back(
 ) -> None:
     # Constraints forbid all codex-compatible vendors (GPT, GLM, Kimi), leaving
     # zero eligible workers; router outage fallback must NOT run.
-    constraints = RoutingConstraints(
-        disallowed_vendors=frozenset({"openai", "zai", "moonshot"})
-    )
+    constraints = RoutingConstraints(disallowed_vendors=frozenset({"openai", "zai", "moonshot"}))
     _parent, child, conv_store = await _create_parent_and_constrained_child(
         client,
         db_uri,
@@ -395,9 +393,7 @@ async def test_native_terminal_dispatch_enforces_persisted_constraints(
             patch.object(
                 orchestration_module, "_native_pane_harness", return_value="codex-native"
             ),
-            patch.object(
-                orchestration_module, "_get_runner_client", return_value=runner_client
-            ),
+            patch.object(orchestration_module, "_get_runner_client", return_value=runner_client),
             patch.object(
                 orchestration_module,
                 "_native_turn_catalog",
@@ -591,9 +587,7 @@ async def test_native_smart_routing_create_ungatewayed_early_return_enforces_con
             return_value=("codex-native",),
         ),
         patch.object(orchestration_module, "_oss_routing_available", return_value=False),
-        patch.object(
-            orchestration_module, "_non_gateway_external_available", return_value=False
-        ),
+        patch.object(orchestration_module, "_non_gateway_external_available", return_value=False),
     ):
         with pytest.raises(OmnigentError, match="Routing constraint violation"):
             await orchestration_module._resolve_native_smart_routing(

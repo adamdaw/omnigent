@@ -3265,9 +3265,7 @@ async def _execute_subagent_tool(
             constraint_check = validate_routing_decision(
                 harness=child_harness,
                 model=(
-                    effective_dispatch_model
-                    if isinstance(effective_dispatch_model, str)
-                    else None
+                    effective_dispatch_model if isinstance(effective_dispatch_model, str) else None
                 ),
                 constraints=routing_constraints,
             )

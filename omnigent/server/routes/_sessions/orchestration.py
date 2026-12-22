@@ -9599,9 +9599,7 @@ async def _dispatch_session_event_to_runner_impl(
         try:
             if (
                 _native_routing_enabled
-                and not (
-                    has_explicit_model_label(conv.labels) and conv.model_override is not None
-                )
+                and not (has_explicit_model_label(conv.labels) and conv.model_override is not None)
                 and (conv.model_override is None or conv.parent_conversation_id is not None)
             ):
                 from omnigent.server.routing_constraints import (

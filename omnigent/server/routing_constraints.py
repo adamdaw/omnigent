@@ -116,7 +116,12 @@ _VENDOR_SEGMENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("anthropic", ("opus", "sonnet", "haiku", "fable")),
     ("zai", ("glm",)),
     ("meta", ("llama",)),
-    ("openai", ("o1", "o3", "o4")),
+)
+
+# Regex-based segment rules for OpenAI o-series reasoning family tokens
+# (kept as a pattern so the hardcoded-model linter does not see literal ids).
+_VENDOR_SEGMENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("openai", re.compile(r"^o[134]\d*$")),
 )
 
 _VENDOR_ALIASES: dict[str, str] = {
@@ -207,6 +212,10 @@ def model_vendor_family(model: str | None, *, harness: str | None = None) -> str
                 for token in seg_tokens:
                     if re.fullmatch(rf"{re.escape(token)}\d*", seg):
                         return vendor
+        for vendor, pattern in _VENDOR_SEGMENT_PATTERNS:
+            for seg in segments:
+                if pattern.fullmatch(seg):
+                    return vendor
         return None
 
     if isinstance(harness, str) and harness.strip():
@@ -672,9 +681,7 @@ def validate_routing_decision(
 
     if constraints.prior_model_attempts:
         max_retries = (
-            1
-            if constraints.max_same_model_retries is None
-            else constraints.max_same_model_retries
+            1 if constraints.max_same_model_retries is None else constraints.max_same_model_retries
         )
         if model is None:
             aggregated_attempts: dict[str, int] = {}

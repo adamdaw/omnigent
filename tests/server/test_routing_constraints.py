@@ -26,6 +26,16 @@ from omnigent.server.routing_constraints import (
 from omnigent.server.smart_routing import RoutingResult, route_session_harness
 from tests.server.helpers import FakeCaps, FakeRoutingClient
 
+
+@pytest.fixture(autouse=True)
+def _disable_harness_cli_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests on routing constraints rather than host CLI availability."""
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.missing_harness_cli",
+        lambda _harness: None,
+    )
+
+
 # ── 1. Classification & model vendor family resolution ──────────────────────
 
 
@@ -143,9 +153,7 @@ def test_validate_cross_vendor_reviewer_independence() -> None:
     assert same_vendor_other_tool.violations[0].constraint == "reviewer_independence"
 
     # Violation: multi-model tool with no model (unknown vendor fails closed).
-    unknown_reviewer = validate_routing_decision(
-        harness="pi", model=None, constraints=constraints
-    )
+    unknown_reviewer = validate_routing_decision(harness="pi", model=None, constraints=constraints)
     assert unknown_reviewer.ok is False
     assert unknown_reviewer.violations[0].constraint == "reviewer_independence"
     assert "unknown vendor" in unknown_reviewer.error_message()
