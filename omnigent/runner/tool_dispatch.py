@@ -84,6 +84,12 @@ from omnigent.runner.subagent_routing import (
     encode_routing_constraints_label,
 )
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
+from omnigent.server.delegation_handoff import (
+    DELEGATION_HANDOFF_LABEL_KEY,
+    DELEGATION_HANDOFF_PRESENT_LABEL_KEY,
+    DelegationHandoff,
+    encode_delegation_handoff_label,
+)
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
@@ -2878,6 +2884,14 @@ async def _execute_subagent_tool(
     except ValueError as exc:
         return f"Error: sys_session_send invalid 'routing_constraints': {exc}"
 
+    raw_handoff = raw_args_obj.get("handoff") if isinstance(raw_args_obj, dict) else None
+    try:
+        delegation_handoff = (
+            DelegationHandoff.from_payload(raw_handoff) if raw_handoff is not None else None
+        )
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'handoff': {exc}"
+
     # By-session-id mode: post to an existing direct child instead of
     # spawning/continuing a named (agent, title) sub-agent.
     target_session_id = args.get("session_id")
@@ -2930,6 +2944,13 @@ async def _execute_subagent_tool(
                 f"existing session {target_session_id!r}. Re-send without "
                 "'routing_constraints' to continue it, or spawn a fresh session "
                 "with the required constraints."
+            )
+        if delegation_handoff is not None:
+            return (
+                "Error: sys_session_send 'handoff' applies only when a "
+                "sub-agent session is first created; it cannot replace the "
+                f"contract on existing session {target_session_id!r}. Re-send "
+                "without 'handoff' to continue it, or spawn a fresh session."
             )
         dispatch_created_by = await _session_turn_actor(
             server_client=server_client,
@@ -3047,6 +3068,15 @@ async def _execute_subagent_tool(
                 f"{child_session_id}. Re-send without 'routing_constraints' to "
                 "continue it, or sys_session_close it first to spawn a "
                 "fresh session with the required constraints."
+            )
+        if delegation_handoff is not None:
+            return (
+                f"Error: sys_session_send 'handoff' applies only when a "
+                f"sub-agent session is first created; {sub_agent_name!r} "
+                f"title {session_name!r} already exists as "
+                f"{child_session_id}. Re-send without 'handoff' to "
+                "continue it, or sys_session_close it first to spawn a "
+                "fresh session with a new handoff contract."
             )
         child_wrapper_label = _session_wrapper_label(existing)
         existing_work = _subagent_work.get_subagent_work(child_session_id)
@@ -3280,6 +3310,11 @@ async def _execute_subagent_tool(
             dispatch_labels[ROUTING_CONSTRAINTS_LABEL_KEY] = encode_routing_constraints_label(
                 routing_constraints
             )
+        if delegation_handoff is not None:
+            dispatch_labels[DELEGATION_HANDOFF_LABEL_KEY] = encode_delegation_handoff_label(
+                delegation_handoff
+            )
+            dispatch_labels[DELEGATION_HANDOFF_PRESENT_LABEL_KEY] = "1"
 
         # A dispatch that names no effort inherits the sub-agent spec's
         # ``executor.reasoning_effort``, so a worker's default is declared
@@ -3486,8 +3521,13 @@ async def _execute_subagent_tool(
     # On copy failure we surface the error to the parent and post no
     # event — but first undo the registrations made above so a failed
     # spawn doesn't leak a phantom child.
+    delivered_message = (
+        f"{delegation_handoff.render_prompt_block()}\n\n{message}"
+        if (created_child and delegation_handoff is not None)
+        else message
+    )
     copy_result = await _build_subagent_message_content(
-        message,
+        delivered_message,
         file_ids,
         child_session_id=child_session_id,
         parent_session_id=conversation_id,
@@ -3550,6 +3590,12 @@ async def _execute_subagent_tool(
         "status": "launching",
         "message": _subagent_launching_message(sub_agent_name, session_name, child_session_id),
     }
+    if created_child and delegation_handoff is not None:
+        handle["handoff"] = {
+            "present": True,
+            "schema_version": delegation_handoff.schema_version,
+            "fields": delegation_handoff.declared_fields(),
+        }
     # Smart Routing may have picked the model; say so rather than let it differ silently.
     routing = _routed_model_report(msg_resp, model)
     if routing is not None:

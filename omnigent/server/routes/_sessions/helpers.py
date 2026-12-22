@@ -11504,6 +11504,44 @@ def _reject_server_reserved_label_seed(
             parse_routing_constraints_label(labels)
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+    from omnigent.server.delegation_handoff import (
+        DELEGATION_HANDOFF_LABEL_KEY,
+        DELEGATION_HANDOFF_PRESENT_LABEL_KEY,
+        parse_delegation_handoff_label,
+    )
+
+    if DELEGATION_HANDOFF_LABEL_KEY in labels or DELEGATION_HANDOFF_PRESENT_LABEL_KEY in labels:
+        if not at_creation:
+            bad_key = (
+                DELEGATION_HANDOFF_LABEL_KEY
+                if DELEGATION_HANDOFF_LABEL_KEY in labels
+                else DELEGATION_HANDOFF_PRESENT_LABEL_KEY
+            )
+            raise OmnigentError(
+                f"label {bad_key!r} is set only when a session is created"
+                " and cannot be modified by clients",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if DELEGATION_HANDOFF_LABEL_KEY in labels:
+            try:
+                parse_delegation_handoff_label(labels)
+            except ValueError as exc:
+                raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
+            if (
+                DELEGATION_HANDOFF_PRESENT_LABEL_KEY in labels
+                and labels.get(DELEGATION_HANDOFF_PRESENT_LABEL_KEY) != "1"
+            ):
+                raise OmnigentError(
+                    f"label {DELEGATION_HANDOFF_PRESENT_LABEL_KEY!r} must be '1' when "
+                    f"{DELEGATION_HANDOFF_LABEL_KEY!r} is set",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+        else:
+            raise OmnigentError(
+                f"label {DELEGATION_HANDOFF_PRESENT_LABEL_KEY!r} cannot be set without "
+                f"{DELEGATION_HANDOFF_LABEL_KEY!r}",
+                code=ErrorCode.INVALID_INPUT,
+            )
     # The archive timestamp is stamped by the server on the archive transition
     # only; a client write would forge the retention clock, including on shared
     # sessions the caller does not own.
