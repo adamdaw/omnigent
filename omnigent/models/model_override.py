@@ -9,7 +9,11 @@ charset rejects anything shell- or flag-shaped before it is persisted.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+from collections.abc import Mapping, Sequence
+from pathlib import Path
 
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_availability import CODEX_CANONICAL_HARNESSES
@@ -320,3 +324,126 @@ def harness_supports_model_override(harness: str | None) -> bool:
         is_native_harness(harness)
         or canonicalize_harness(harness) in _SDK_MODEL_OVERRIDE_HARNESSES
     )
+
+
+_VARIANT_SUFFIX_RE = re.compile(r"(\[[^\]]+\])$")
+_PI_HARNESS_CANONICAL_NAMES: frozenset[str] = frozenset({"pi", "pi-native", "native-pi"})
+
+
+def is_pi_harness(harness: str | None) -> bool:
+    """Return whether *harness* identifies a Pi harness."""
+    if not harness:
+        return False
+    canon = (canonicalize_harness(harness) or harness).lower().replace("_", "-")
+    return canon in _PI_HARNESS_CANONICAL_NAMES
+
+
+def split_model_variant(model: str) -> tuple[str, str]:
+    """Split a trailing bracketed context/variant suffix from a model id.
+
+    Example: ``"databricks-glm-5-2[1m]"`` -> ``("databricks-glm-5-2", "[1m]")``;
+    ``"claude-opus-4-8"`` -> ``("claude-opus-4-8", "")``.
+    """
+    match = _VARIANT_SUFFIX_RE.search(model)
+    if match is None:
+        return model, ""
+    suffix = match.group(1)
+    base = model[: -len(suffix)]
+    if not base:
+        return model, ""
+    return base, suffix
+
+
+def pi_models_json_path() -> Path:
+    """Return the path to Pi's local ``models.json`` configuration."""
+    env_dir = os.environ.get("PI_CODING_AGENT_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser() / "models.json"
+    return Path.home() / ".pi" / "agent" / "models.json"
+
+
+def load_pi_local_providers() -> dict[str, list[str]]:
+    """Read local provider -> declared model ids from this host's ``models.json``.
+
+    Only providers with an explicit ``"models": [...]`` list are included
+    (including declared-empty ``"models": []`` lists so callers distinguish an
+    empty local provider from an undeclared one). Returns ``{}`` when the file
+    is absent, unreadable, or malformed.
+    """
+    models_path = pi_models_json_path()
+    try:
+        raw = json.loads(models_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    providers = raw.get("providers")
+    if not isinstance(providers, dict):
+        return {}
+    result: dict[str, list[str]] = {}
+    for provider_name, provider_cfg in providers.items():
+        if not isinstance(provider_name, str) or not provider_name:
+            continue
+        if not isinstance(provider_cfg, dict):
+            continue
+        raw_models = provider_cfg.get("models")
+        if not isinstance(raw_models, list):
+            continue
+        result[provider_name] = [
+            entry["id"]
+            for entry in raw_models
+            if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"]
+        ]
+    return result
+
+
+def check_pi_local_providers(
+    model: str,
+    providers: Mapping[str, Sequence[str]] | None,
+    *,
+    source_label: str | None = None,
+) -> tuple[bool, str | None]:
+    """Validate a ``provider/model`` id against pre-loaded Pi local providers.
+
+    Pure helper with no filesystem I/O so server-side hooks can validate
+    against runner-reported ``pi_local_providers`` without touching server disk.
+
+    :param model: Requested model id, e.g. ``"local-vllm/qwen38-flash-next"``.
+    :param providers: Mapping of declared local provider name to its declared
+        model ids (empty sequence denotes a declared-empty provider).
+    :param source_label: Optional location description for error messages.
+    :returns: ``(matched_local_provider, error_message)``.
+    """
+    if not providers or "/" not in model:
+        return False, None
+    provider_name, model_id = model.split("/", 1)
+    if not provider_name or not model_id or provider_name not in providers:
+        return False, None
+    declared_ids = [mid for mid in providers[provider_name] if isinstance(mid, str) and mid]
+    where = f" in {source_label}" if source_label else " on this runner"
+    if not declared_ids:
+        return (
+            True,
+            f"model {model!r} is not configured under pi provider {provider_name!r}"
+            f"{where}: provider declares no models.",
+        )
+    if model_id in declared_ids:
+        return True, None
+    sample = ", ".join(declared_ids[:8])
+    more = f" (+{len(declared_ids) - 8} more)" if len(declared_ids) > 8 else ""
+    return (
+        True,
+        f"model {model!r} is not configured under pi provider {provider_name!r}"
+        f"{where}. Configured models: {sample}{more}.",
+    )
+
+
+def check_pi_local_models_json(model: str) -> tuple[bool, str | None]:
+    """Check a ``provider/model`` id against this host's Pi ``models.json``.
+
+    Intended for runner-local checks (e.g. ``tool_dispatch``). Server-side code
+    must use :func:`check_pi_local_providers` with runner-supplied metadata.
+    """
+    models_path = pi_models_json_path()
+    providers = load_pi_local_providers()
+    return check_pi_local_providers(model, providers, source_label=str(models_path))

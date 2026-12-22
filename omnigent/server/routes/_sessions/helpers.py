@@ -8943,11 +8943,15 @@ class _SessionEventDispatchResult:
         ``"pending_a1b2c3"`` — surfaced to the sender so it can adopt
         the id and dedupe against the snapshot. ``None`` for non-native
         events (already persisted, so no separate pending entry).
+    :param model_routing: The routing decision this request made, e.g.
+        ``{"picked_model": "m", "applied": True, "model": "m"}``; ``None`` when
+        it made none.
     """
 
     item_id: str | None
     pending_id: str | None
     accepted: bool = True
+    model_routing: dict[str, Any] | None = None
 
 
 def _extract_persistent_item_from_sse(
@@ -11471,6 +11475,17 @@ def _reject_server_reserved_label_seed(
     ):
         raise OmnigentError(
             f"label {reserved[0]!r} is set only when a session is created"
+            " and cannot be set by clients",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    # The explicit-model marker is only honored when paired with a caller's
+    # create-time ``model_override``; disallow client writes via PATCH so a
+    # running session's routing-precedence provenance cannot be spoofed later.
+    from omnigent.runner.subagent_routing import EXPLICIT_MODEL_LABEL_KEY
+
+    if not at_creation and EXPLICIT_MODEL_LABEL_KEY in labels:
+        raise OmnigentError(
+            f"label {EXPLICIT_MODEL_LABEL_KEY!r} is set only when a session is created"
             " and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
