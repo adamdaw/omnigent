@@ -151,6 +151,7 @@ def parse_routing_constraints_label(labels: Mapping[str, str] | None) -> Any:
 
     return RoutingConstraints.from_payload(parsed)
 
+
 #: Conversation label fingerprinting the prompt a create-time route scored.
 #: A native Smart Routing create routes the prompt the user typed on the
 #: landing screen, and that same prompt is then submitted inside the harness —

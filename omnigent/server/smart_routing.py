@@ -334,6 +334,7 @@ def _catalog_wire_apis(raw: object) -> frozenset[ModelWireAPI]:
 #: stale for hours", not for freshness per turn.
 RUNNER_CATALOG_TTL_S = 300.0
 
+
 @dataclass(frozen=True)
 class _RunnerCatalogSnapshot:
     """Parsed runner catalog plus per-worker verification and local pi providers."""

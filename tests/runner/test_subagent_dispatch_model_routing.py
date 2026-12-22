@@ -21,6 +21,15 @@ PARENT_ID = "conv_parent"
 CHILD_ID = "conv_child"
 
 
+@pytest.fixture(autouse=True)
+def _disable_harness_cli_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests on model routing/validation rather than host CLI availability."""
+    monkeypatch.setattr(
+        "omnigent.onboarding.harness_install.missing_harness_cli",
+        lambda _harness: None,
+    )
+
+
 def _decision(picked: str, *, applied: bool = True, model: str | None = None) -> dict[str, Any]:
     """A ``model_routing`` object as the message POST response carries it."""
     return {"picked_model": picked, "applied": applied, "model": model or picked}
@@ -74,9 +83,7 @@ async def _dispatch(
     title: str | None = None,
     **dispatch_args: Any,
 ) -> dict[str, Any]:
-    raw = await _dispatch_raw(
-        client, agent=agent, harness=harness, title=title, **dispatch_args
-    )
+    raw = await _dispatch_raw(client, agent=agent, harness=harness, title=title, **dispatch_args)
     return json.loads(raw)
 
 
@@ -335,9 +342,7 @@ async def test_verified_catalog_accepts_matching_explicit_model() -> None:
     verified_listing = ModelListing(
         source="live",
         verified=True,
-        models=(
-            ModelEntry(id="databricks-gpt-6-astra", family="openai"),
-        ),
+        models=(ModelEntry(id="databricks-gpt-6-astra", family="openai"),),
         note="live catalog",
     )
     with patch(
