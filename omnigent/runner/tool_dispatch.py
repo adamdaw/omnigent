@@ -78,7 +78,11 @@ from omnigent.runner.journal_tools import (
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
-from omnigent.runner.subagent_routing import EXPLICIT_MODEL_LABEL_KEY
+from omnigent.runner.subagent_routing import (
+    EXPLICIT_MODEL_LABEL_KEY,
+    ROUTING_CONSTRAINTS_LABEL_KEY,
+    encode_routing_constraints_label,
+)
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
@@ -2859,6 +2863,21 @@ async def _execute_subagent_tool(
     except (ValueError, TypeError) as exc:
         return f"Error: sys_session_send invalid 'cost_budget': {exc}"
 
+    from omnigent.server.routing_constraints import (
+        RoutingConstraints,
+        validate_routing_decision,
+    )
+
+    raw_args_obj = args.get("args")
+    try:
+        routing_constraints = (
+            RoutingConstraints.from_payload(raw_args_obj)
+            if isinstance(raw_args_obj, dict)
+            else None
+        )
+    except ValueError as exc:
+        return f"Error: sys_session_send invalid 'routing_constraints': {exc}"
+
     # By-session-id mode: post to an existing direct child instead of
     # spawning/continuing a named (agent, title) sub-agent.
     target_session_id = args.get("session_id")
@@ -2903,6 +2922,14 @@ async def _execute_subagent_tool(
                 "sub-agent session is first created; it cannot change an "
                 "existing session. Re-send without 'cost_budget' to continue "
                 f"session {target_session_id!r}."
+            )
+        if routing_constraints is not None and not routing_constraints.is_empty:
+            return (
+                "Error: sys_session_send 'routing_constraints' applies only when a "
+                "sub-agent session is first created; it cannot validate or re-route "
+                f"existing session {target_session_id!r}. Re-send without "
+                "'routing_constraints' to continue it, or spawn a fresh session "
+                "with the required constraints."
             )
         dispatch_created_by = await _session_turn_actor(
             server_client=server_client,
@@ -3011,6 +3038,15 @@ async def _execute_subagent_tool(
                 f"{child_session_id}. Re-send without 'cost_budget' to "
                 "continue it, or sys_session_close it first to spawn a "
                 "fresh session with the requested budget."
+            )
+        if routing_constraints is not None and not routing_constraints.is_empty:
+            return (
+                f"Error: sys_session_send 'routing_constraints' applies only when a "
+                f"sub-agent session is first created; {sub_agent_name!r} "
+                f"title {session_name!r} already exists as "
+                f"{child_session_id}. Re-send without 'routing_constraints' to "
+                "continue it, or sys_session_close it first to spawn a "
+                "fresh session with the required constraints."
             )
         child_wrapper_label = _session_wrapper_label(existing)
         existing_work = _subagent_work.get_subagent_work(child_session_id)
@@ -3216,6 +3252,35 @@ async def _execute_subagent_tool(
                     agent_spec=agent_spec,
                     harness=child_harness,
                 )
+        if routing_constraints is not None and not routing_constraints.is_empty:
+            sub_spec_for_constraints = _find_subagent_spec(sub_agent_name, agent_spec)
+            spec_pinned_model = getattr(
+                getattr(sub_spec_for_constraints, "executor", None), "model", None
+            )
+            effective_dispatch_model = create_body.get("model_override") or (
+                spec_pinned_model
+                if isinstance(spec_pinned_model, str) and spec_pinned_model
+                else None
+            )
+            constraint_check = validate_routing_decision(
+                harness=child_harness,
+                model=(
+                    effective_dispatch_model if isinstance(effective_dispatch_model, str) else None
+                ),
+                constraints=routing_constraints,
+            )
+            if not constraint_check.ok:
+                return (
+                    f"Error: sys_session_send rejected for sub-agent "
+                    f"{sub_agent_name!r}: {constraint_check.error_message()}"
+                )
+            # Persist constraints on the child session so server-side first-message
+            # Smart Routing and pre-dispatch checks cannot replace the model with
+            # a forbidden choice.
+            dispatch_labels[ROUTING_CONSTRAINTS_LABEL_KEY] = encode_routing_constraints_label(
+                routing_constraints
+            )
+
         # A dispatch that names no effort inherits the sub-agent spec's
         # ``executor.reasoning_effort``, so a worker's default is declared
         # once in its config instead of depending on the orchestrator

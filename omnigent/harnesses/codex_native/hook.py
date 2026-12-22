@@ -312,7 +312,7 @@ def _main_route_turn(argv: list[str]) -> int:
     # scoped to a session: this bridge dir is shared with whichever
     # conversation a ``/clear`` rotation or a fork left behind, and their
     # verdict is not ours. Still zero network on the fast path.
-    if turn_routing_marker_present(bridge_dir, session_id):
+    if turn_routing_marker_present(bridge_dir, session_id, honor_fast_skip=True):
         trace_turn_routing(bridge_dir, "skip", "marker present")
         return 0
 
@@ -332,6 +332,16 @@ def _main_route_turn(argv: list[str]) -> int:
         # holds the bearer token, and this trace is world-readable stderr.
         trace_turn_routing(bridge_dir, "fail-open", "no verdict from the turn router")
         return 0
+    if decision.get("action") == "deny":
+        rationale = decision.get("rationale")
+        reason = (
+            rationale
+            if isinstance(rationale, str) and rationale
+            else "Blocked by hard routing constraints."
+        )
+        trace_turn_routing(bridge_dir, "deny", reason)
+        sys.stdout.write(json.dumps({"decision": "block", "reason": reason}))
+        return 0
     model = decision.get("model")
     if decision.get("action") != "route" or not isinstance(model, str) or not model:
         rationale = decision.get("rationale")
@@ -350,6 +360,15 @@ def _main_route_turn(argv: list[str]) -> int:
 
     declined = _apply_thread_model(bridge_dir, model)
     if declined is not None:
+        if decision.get("constrained"):
+            reason = (
+                f"Hard routing constraints are active, but Codex could not switch "
+                f"to compliant model {model} ({declined}); blocking execution on "
+                "the unverified current model."
+            )
+            trace_turn_routing(bridge_dir, "deny", reason)
+            sys.stdout.write(json.dumps({"decision": "block", "reason": reason}))
+            return 0
         # No marker: the prompt is about to run, and the marker is what
         # tells the runner to replay it. Writing one here would replay a
         # prompt that already ran. The server-side pin still keeps the
@@ -363,7 +382,10 @@ def _main_route_turn(argv: list[str]) -> int:
         return 0
     # Marker after the switch and before the block, so its presence means
     # both "the routed model is applied" and "this prompt was dropped, you
-    # owe it a replay".
+    # owe it a replay". For constrained sessions, skip writing the persistent
+    # fast-skip marker only when non-terminal? No: here a route-replay block
+    # NEEDS the marker for the runner replay handshake, so only non-route
+    # allows stay marker-free (via terminal=False above).
     if not _write_marker(bridge_dir, session_id, decision):
         trace_turn_routing(bridge_dir, "fail-open", "could not write the block marker")
         return 0
@@ -408,6 +430,7 @@ def _write_marker(bridge_dir: Path, session_id: str, decision: dict[str, object]
         bridge_dir,
         session_id=session_id,
         decision_id=decision_id if isinstance(decision_id, str) else None,
+        constrained=bool(decision.get("constrained")),
     ):
         return True
     print(

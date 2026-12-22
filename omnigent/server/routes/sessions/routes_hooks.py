@@ -1911,8 +1911,8 @@ def register_hooks_routes(
                 conversation_store.get_conversation, conv.parent_conversation_id
             )
         if conv is None or not subagent_routing_enabled(conv.subagent_routing_override):
-            # Allowed unchanged, and deliberately not persisted: an
-            # unrouted spawn is not a decision worth a transcript item.
+            # Automatic model selection is off, but caller-supplied hard
+            # constraints must still be enforced before allowing the spawn.
             _logger.info(
                 "route-subagent: subagent routing disabled for session=%s harness=%s",
                 session_id,
@@ -1922,6 +1922,24 @@ def register_hooks_routes(
                 action="allow",
                 rationale="subagent routing disabled for this session",
             )
+            disabled_constraints = route_request.constraints
+            if disabled_constraints is not None and not disabled_constraints.is_empty:
+                from omnigent.runner.subagent_routing import _enforce_decision_constraints
+
+                if conv is not None and conv.host_id:
+                    host_registry = getattr(request.app.state, "host_registry", None)
+                    conn = host_registry.get(conv.host_id) if host_registry is not None else None
+                    hello = getattr(conn, "hello", None) if conn is not None else None
+                    configured = getattr(hello, "configured_harnesses", None)
+                    if isinstance(configured, dict):
+                        from dataclasses import replace as _dc_replace
+
+                        disabled_constraints = _dc_replace(
+                            disabled_constraints, configured_harnesses=configured
+                        )
+                unrouted = _enforce_decision_constraints(
+                    route_request, unrouted, disabled_constraints
+                )
             return Response(
                 content=json.dumps(unrouted.to_payload()),
                 media_type="application/json",
@@ -1949,6 +1967,24 @@ def register_hooks_routes(
             None,
             None,
         )
+        # Attach host readiness when the session is bound to a live host so
+        # hard availability constraints reject unready harnesses before spawn.
+        hook_constraints = route_request.constraints
+        if conv.host_id:
+            host_registry = getattr(request.app.state, "host_registry", None)
+            conn = host_registry.get(conv.host_id) if host_registry is not None else None
+            hello = getattr(conn, "hello", None) if conn is not None else None
+            configured = getattr(hello, "configured_harnesses", None)
+            if isinstance(configured, dict):
+                from dataclasses import replace as _dc_replace
+
+                from omnigent.server.routing_constraints import RoutingConstraints
+
+                hook_constraints = (
+                    _dc_replace(hook_constraints, configured_harnesses=configured)
+                    if hook_constraints is not None
+                    else RoutingConstraints(configured_harnesses=configured)
+                )
         decision = await resolve_subagent_route(
             session_id,
             route_request,
@@ -1960,6 +1996,7 @@ def register_hooks_routes(
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
             allow_static_fallback=gateway_backed,
+            constraints=hook_constraints,
             persist=store_persister(session_id, conversation_store),
         )
         return Response(
@@ -2067,6 +2104,42 @@ def register_hooks_routes(
             else True
         )
 
+        turn_constraints = None
+        if conv is not None and conv.labels:
+            from omnigent.runner.subagent_routing import parse_routing_constraints_label
+
+            try:
+                turn_constraints = parse_routing_constraints_label(conv.labels)
+            except ValueError as exc:
+                # Return HTTP 200 action="deny" (not HTTP 400) so the runner
+                # relay preserves the denial rather than treating an HTTP error
+                # as a fail-open transport outage.
+                from omnigent.runner.turn_routing import TurnRouteDecision
+
+                denied = TurnRouteDecision(
+                    action="deny",
+                    rationale=f"Invalid persisted routing constraints on session: {exc}",
+                    terminal=False,
+                    constrained=True,
+                )
+                return Response(
+                    content=json.dumps(denied.to_payload()),
+                    media_type="application/json",
+                )
+        if turn_constraints is not None and not turn_constraints.is_empty and conv is not None:
+            host_id = conv.host_id or (parent.host_id if parent is not None else None)
+            if host_id:
+                host_registry = getattr(request.app.state, "host_registry", None)
+                conn = host_registry.get(host_id) if host_registry is not None else None
+                hello = getattr(conn, "hello", None) if conn is not None else None
+                configured = getattr(hello, "configured_harnesses", None)
+                if isinstance(configured, dict):
+                    from dataclasses import replace as _dc_replace
+
+                    turn_constraints = _dc_replace(
+                        turn_constraints, configured_harnesses=configured
+                    )
+
         async def _route(
             harness: str | None, prompt: str
         ) -> tuple[str | None, dict[str, Any] | None]:
@@ -2078,6 +2151,7 @@ def register_hooks_routes(
                 catalog=catalog,
                 gateway_backed=turn_gateway_backed,
                 allow_static_fallback=turn_gateway_backed,
+                constraints=turn_constraints,
             )
 
         async def _pin(model: str) -> bool:
@@ -2156,6 +2230,7 @@ def register_hooks_routes(
             pin=_pin,
             persist=_persist,
             record_decline=_record_decline,
+            constraints=turn_constraints,
         )
         _logger.info(
             "route-turn: session=%s harness=%s live_model=%s pinned=%s action=%s model=%s",

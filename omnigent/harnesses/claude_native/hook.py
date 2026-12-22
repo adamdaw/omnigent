@@ -1482,7 +1482,7 @@ def _main_route_turn(argv: list[str]) -> int:
     # scoped to a session: a ``/clear`` rotation hands this same bridge dir to
     # a NEW conversation, whose first message must still be able to route.
     # Still zero network on the fast path.
-    if turn_routing_marker_present(bridge_dir, session_id):
+    if turn_routing_marker_present(bridge_dir, session_id, honor_fast_skip=True):
         return 0
 
     body = {
@@ -1496,6 +1496,16 @@ def _main_route_turn(argv: list[str]) -> int:
     url = endpoint.url + ROUTE_PATH_TEMPLATE.format(session_id=url_component(session_id))
     decision = _route_turn_post(url, endpoint.token, body, HOOK_REQUEST_TIMEOUT_S)
     if decision is None:
+        return 0
+    if decision.get("action") == "deny":
+        rationale = decision.get("rationale")
+        reason = (
+            rationale
+            if isinstance(rationale, str) and rationale
+            else "Blocked by hard routing constraints."
+        )
+        sys.stdout.write(json.dumps({"decision": "block", "reason": reason}))
+        sys.stdout.flush()
         return 0
     model = decision.get("model")
     if decision.get("action") != "route" or not isinstance(model, str) or not model:
@@ -1540,6 +1550,7 @@ def _write_turn_routing_marker(
         bridge_dir,
         session_id=session_id,
         decision_id=decision_id if isinstance(decision_id, str) else None,
+        constrained=bool(decision.get("constrained")),
     ):
         return True
     print(

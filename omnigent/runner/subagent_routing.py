@@ -115,10 +115,41 @@ ROUTING_APPLIED_LABEL_KEY = "omnigent.routing.applied"
 #: routable.
 EXPLICIT_MODEL_LABEL_KEY = "omnigent.dispatch.explicit_model"
 
+#: Session label carrying JSON-serialized create-time hard routing constraints
+#: so server-side first-message routing and pre-dispatch checks enforce them.
+ROUTING_CONSTRAINTS_LABEL_KEY = "omnigent.routing.constraints"
+
 
 def has_explicit_model_label(labels: Mapping[str, str] | None) -> bool:
     """Return ``True`` only when ``EXPLICIT_MODEL_LABEL_KEY`` is strictly ``"1"``."""
     return bool(labels) and labels.get(EXPLICIT_MODEL_LABEL_KEY) == "1"
+
+
+def encode_routing_constraints_label(constraints: Any) -> str:
+    """Serialize *constraints* into a compact JSON string for session labels."""
+    return json.dumps(constraints.to_payload(), sort_keys=True, separators=(",", ":"))
+
+
+def parse_routing_constraints_label(labels: Mapping[str, str] | None) -> Any:
+    """Parse ``ROUTING_CONSTRAINTS_LABEL_KEY`` from *labels*, raising on corruption."""
+    if not labels or ROUTING_CONSTRAINTS_LABEL_KEY not in labels:
+        return None
+    raw = labels.get(ROUTING_CONSTRAINTS_LABEL_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} must be a non-empty JSON object"
+        )
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} contains invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} must decode to a JSON object")
+    from omnigent.server.routing_constraints import RoutingConstraints
+
+    return RoutingConstraints.from_payload(parsed)
 
 
 #: Conversation label fingerprinting the prompt a create-time route scored.
@@ -360,6 +391,7 @@ class SubagentRouteRequest:
     fork: bool = False
     parent_model: str | None = None
     requested_model: str | None = None
+    constraints: Any = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> SubagentRouteRequest:
@@ -367,8 +399,11 @@ class SubagentRouteRequest:
 
         :param payload: Decoded JSON object from the hook script.
         :returns: Parsed request.
-        :raises ValueError: If ``harness`` is missing or not a string.
+        :raises ValueError: If ``harness`` is missing or not a string, or if
+            any hard routing constraint field is malformed.
         """
+        from omnigent.server.routing_constraints import RoutingConstraints
+
         harness = payload.get("harness")
         if not isinstance(harness, str) or not harness.strip():
             raise ValueError("route-subagent body requires a non-empty 'harness' string")
@@ -377,6 +412,7 @@ class SubagentRouteRequest:
         prompt = payload.get("prompt")
         parent_model = payload.get("parent_model")
         requested_model = payload.get("requested_model")
+        constraints = RoutingConstraints.from_payload(payload)
         return cls(
             harness=harness.strip(),
             task_name=task_name[:_TASK_NAME_CAP] if isinstance(task_name, str) else "",
@@ -393,6 +429,7 @@ class SubagentRouteRequest:
             requested_model=(
                 requested_model if isinstance(requested_model, str) and requested_model else None
             ),
+            constraints=constraints,
         )
 
 
@@ -718,6 +755,7 @@ async def resolve_subagent_route(
     cross_harness: bool = False,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
     persist: Callable[[RoutingDecisionData], Awaitable[None]] | None = None,
 ) -> SubagentRouteDecision:
     """Decide what happens to one native-subagent spawn.
@@ -761,6 +799,7 @@ async def resolve_subagent_route(
         pi_local_providers=pi_local_providers,
         gateway_backed=gateway_backed,
         allow_static_fallback=allow_static_fallback,
+        constraints=constraints if constraints is not None else req.constraints,
     )
     if persist is not None:
         try:
@@ -1046,6 +1085,36 @@ def _resolve_explicit_requested_model(
     )
 
 
+def _enforce_decision_constraints(
+    req: SubagentRouteRequest,
+    decision: SubagentRouteDecision,
+    constraints: Any,
+    *,
+    offered_candidates: Mapping[str, list[str]] | None = None,
+) -> SubagentRouteDecision:
+    """Reject a non-deny decision that violates any active hard constraint."""
+    if constraints is None or constraints.is_empty or decision.action == "deny":
+        return decision
+    from omnigent.server.routing_constraints import validate_routing_decision
+
+    effective_harness = decision.harness or req.harness
+    effective_model = decision.model or req.requested_model or req.parent_model
+    check = validate_routing_decision(
+        harness=effective_harness,
+        model=effective_model,
+        constraints=constraints,
+        offered_candidates=offered_candidates,
+    )
+    if check.ok:
+        return decision
+    return SubagentRouteDecision(
+        action="deny",
+        rationale=check.error_message(),
+        raw_model=decision.raw_model or decision.model,
+        router_source=decision.router_source,
+    )
+
+
 async def _decide(
     session_id: str,
     req: SubagentRouteRequest,
@@ -1059,13 +1128,15 @@ async def _decide(
     pi_local_providers: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
 ) -> SubagentRouteDecision:
     if req.fork:
-        return SubagentRouteDecision(
+        fork_decision = SubagentRouteDecision(
             action="allow",
             rationale="Fork keeps the parent's model; forks are not routed",
             model=req.parent_model,
         )
+        return _enforce_decision_constraints(req, fork_decision, constraints)
 
     candidates = (
         available_models
@@ -1082,7 +1153,7 @@ async def _decide(
     # Explicit model choices take precedence over automatic routing: validate
     # and honor (or deny clearly) before consulting any routing backend.
     if req.requested_model is not None:
-        return _resolve_explicit_requested_model(
+        explicit_decision = _resolve_explicit_requested_model(
             req,
             candidates,
             available_models=available_models,
@@ -1092,6 +1163,21 @@ async def _decide(
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
         )
+        return _enforce_decision_constraints(req, explicit_decision, constraints)
+
+    if constraints is not None and not constraints.is_empty and candidates:
+        from omnigent.server.routing_constraints import (
+            filter_eligible_candidates,
+            no_eligible_worker_error,
+        )
+
+        eligible_candidates, reject_reasons = filter_eligible_candidates(candidates, constraints)
+        if not eligible_candidates:
+            return SubagentRouteDecision(
+                action="deny",
+                rationale=no_eligible_worker_error(reject_reasons),
+            )
+        candidates = eligible_candidates
 
     # Always a task to score: a codex spawn with no prompt and no name routes
     # on the placeholder (see ``_routing_task``) so it lands on the router's
@@ -1110,10 +1196,16 @@ async def _decide(
 
     backends = backends_from_caps(caps)
     if select_router(backends, gateway_backed=gateway_backed) is None:
-        return _unavailable_decision("no routing client configured")
+        return _enforce_decision_constraints(
+            req, _unavailable_decision("no routing client configured"), constraints
+        )
 
     if not candidates:
-        return _unavailable_decision(f"no candidate models for harness {req.harness}")
+        return _enforce_decision_constraints(
+            req,
+            _unavailable_decision(f"no candidate models for harness {req.harness}"),
+            constraints,
+        )
 
     raised: str | None = None
     client: Any = backends.any()  # type: ignore[explicit-any]
@@ -1151,9 +1243,17 @@ async def _decide(
         detail = (
             raised or _opt_str(getattr(client, "last_error", None)) or "router returned no verdict"
         )
-        return _unavailable_decision(detail)
+        return _enforce_decision_constraints(req, _unavailable_decision(detail), constraints)
 
-    return replace(_decision_from_result(req, result, candidates), router_source=source)
+    verdict_decision = replace(
+        _decision_from_result(req, result, candidates), router_source=source
+    )
+    return _enforce_decision_constraints(
+        req,
+        verdict_decision,
+        constraints,
+        offered_candidates=candidates,
+    )
 
 
 def _requested_match(req: SubagentRouteRequest, model: str | None) -> bool:
@@ -1507,11 +1607,13 @@ def _handler_factory(
                     _awaited(resolver(session_id, req)), loop
                 )
                 decision = future.result(timeout=request_timeout_s)
-            except Exception:  # never wedge the spawn path
+            except Exception:  # never wedge the spawn path; still enforce hard constraints
                 _logger.warning(
                     "route-subagent: resolver failed for session=%s", session_id, exc_info=True
                 )
-                decision = _unavailable_decision("routing endpoint failed")
+                decision = _enforce_decision_constraints(
+                    req, _unavailable_decision("routing endpoint failed"), req.constraints
+                )
             self._send(200, decision.to_payload())
 
         def _read_body(self) -> bytes:
@@ -1556,7 +1658,7 @@ def make_server_relay_resolver(
     """
 
     async def _resolve(session_id: str, req: SubagentRouteRequest) -> SubagentRouteDecision:
-        body = {
+        body: dict[str, Any] = {
             "harness": req.harness,
             "task_name": req.task_name,
             "task_description": req.task_description,
@@ -1565,6 +1667,10 @@ def make_server_relay_resolver(
             "parent_model": req.parent_model,
             "requested_model": req.requested_model,
         }
+        if req.constraints is not None:
+            body["routing_constraints"] = req.constraints.to_payload(
+                include_configured_harnesses=True
+            )
         try:
             resp = await server_client.post(
                 SERVER_ROUTE_PATH.format(session_id=session_id),
@@ -1573,14 +1679,22 @@ def make_server_relay_resolver(
             )
             resp.raise_for_status()
             payload = resp.json()
-        except Exception:  # server hop failures are expected
+        except Exception:  # server hop failures are expected; still enforce hard constraints
             _logger.warning(
                 "route-subagent: server relay failed for session=%s", session_id, exc_info=True
             )
-            return _unavailable_decision("routing server unreachable")
+            return _enforce_decision_constraints(
+                req, _unavailable_decision("routing server unreachable"), req.constraints
+            )
         if not isinstance(payload, dict):
-            return _unavailable_decision("unreadable verdict from routing server")
-        return SubagentRouteDecision.from_payload(payload)
+            return _enforce_decision_constraints(
+                req,
+                _unavailable_decision("unreadable verdict from routing server"),
+                req.constraints,
+            )
+        return _enforce_decision_constraints(
+            req, SubagentRouteDecision.from_payload(payload), req.constraints
+        )
 
     return _resolve
 

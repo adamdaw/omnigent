@@ -362,12 +362,25 @@ def test_sanitize_real_sys_session_send_args_collapses_to_object() -> None:
         "reasoning_effort",
         "file_ids",
         "cost_budget",
+        "routing_constraints",
     }
     assert sanitized_args["required"] == ["input"]
-    # Exact dict: the chosen object branch minus its stripped
+
+    # Exact dict: the chosen object branch minus its recursively stripped
     # additionalProperties — anything else means extra keys leaked or
     # the wrong branch was picked.
-    expected = {k: v for k, v in object_branch.items() if k != "additionalProperties"}
+    def _strip_additional_properties(node: object) -> object:
+        if isinstance(node, dict):
+            return {
+                k: _strip_additional_properties(v)
+                for k, v in node.items()
+                if k != "additionalProperties"
+            }
+        if isinstance(node, list):
+            return [_strip_additional_properties(item) for item in node]
+        return node
+
+    expected = _strip_additional_properties(object_branch)
     assert sanitized_args == expected
 
 
