@@ -120,6 +120,7 @@ def has_explicit_model_label(labels: Mapping[str, str] | None) -> bool:
     """Return ``True`` only when ``EXPLICIT_MODEL_LABEL_KEY`` is strictly ``"1"``."""
     return bool(labels) and labels.get(EXPLICIT_MODEL_LABEL_KEY) == "1"
 
+
 #: Conversation label fingerprinting the prompt a create-time route scored.
 #: A native Smart Routing create routes the prompt the user typed on the
 #: landing screen, and that same prompt is then submitted inside the harness —

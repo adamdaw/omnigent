@@ -13622,7 +13622,7 @@ async def _create_session_from_existing_agent(
             )
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
-    initial_labels = dict(body.labels) if body.labels else {}
+    initial_labels: dict[str, str] = dict(body.labels) if body.labels else {}
     if not _explicit_model:
         initial_labels.pop(EXPLICIT_MODEL_LABEL_KEY, None)
     client_surface = resolve_session_surface(
