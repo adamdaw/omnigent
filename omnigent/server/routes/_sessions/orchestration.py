@@ -13862,6 +13862,13 @@ async def _create_session_from_existing_agent(
     initial_labels: dict[str, str] = dict(body.labels) if body.labels else {}
     if not _explicit_model:
         initial_labels.pop(EXPLICIT_MODEL_LABEL_KEY, None)
+    from omnigent.server.delegation_handoff import (
+        DELEGATION_HANDOFF_LABEL_KEY,
+        DELEGATION_HANDOFF_PRESENT_LABEL_KEY,
+    )
+
+    if DELEGATION_HANDOFF_LABEL_KEY in initial_labels:
+        initial_labels[DELEGATION_HANDOFF_PRESENT_LABEL_KEY] = "1"
     client_surface = resolve_session_surface(
         request.headers,
         parent_labels=_parent_for_routing.labels if _parent_for_routing is not None else None,

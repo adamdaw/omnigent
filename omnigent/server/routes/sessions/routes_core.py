@@ -1994,6 +1994,10 @@ def register_core_routes(
             EXPLICIT_MODEL_LABEL_KEY,
             has_explicit_model_label,
         )
+        from omnigent.server.delegation_handoff import (
+            DELEGATION_HANDOFF_LABEL_KEY,
+            DELEGATION_HANDOFF_PRESENT_LABEL_KEY,
+        )
 
         # Trust boundary: only keep the explicit-model marker when paired with
         # a caller-supplied ``model_override`` and the exact ``"1"`` sentinel.
@@ -2004,6 +2008,10 @@ def register_core_routes(
             sanitized_labels = dict(parsed_metadata.labels)
             sanitized_labels.pop(EXPLICIT_MODEL_LABEL_KEY, None)
             parsed_metadata = parsed_metadata.model_copy(update={"labels": sanitized_labels})
+        if DELEGATION_HANDOFF_LABEL_KEY in parsed_metadata.labels:
+            handoff_labels = dict(parsed_metadata.labels)
+            handoff_labels[DELEGATION_HANDOFF_PRESENT_LABEL_KEY] = "1"
+            parsed_metadata = parsed_metadata.model_copy(update={"labels": handoff_labels})
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)

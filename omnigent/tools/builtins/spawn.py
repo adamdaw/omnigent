@@ -528,6 +528,77 @@ def _build_sys_session_send_schema(
                                             "continuation sends."
                                         ),
                                     },
+                                    "handoff": {
+                                        "type": "object",
+                                        "properties": {
+                                            "goal": {
+                                                "type": "string",
+                                                "description": (
+                                                    "Concrete single-sentence objective for the "
+                                                    "delegated worker."
+                                                ),
+                                            },
+                                            "scope_paths": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Optional file or directory paths in scope."
+                                                ),
+                                            },
+                                            "acceptance_criteria": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Optional verifiable done conditions."
+                                                ),
+                                            },
+                                            "verification_commands": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Optional commands the worker should run to "
+                                                    "verify completion."
+                                                ),
+                                            },
+                                            "non_goals": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Optional explicit out-of-scope boundaries."
+                                                ),
+                                            },
+                                            "context_refs": {
+                                                "type": "array",
+                                                "items": {"type": "string"},
+                                                "description": (
+                                                    "Optional frozen commit SHAs, PRs, "
+                                                    "diff paths, or session references."
+                                                ),
+                                            },
+                                            "return_format": {
+                                                "type": "string",
+                                                "description": (
+                                                    "Optional requested response structure."
+                                                ),
+                                            },
+                                            "schema_version": {
+                                                "type": "integer",
+                                                "description": (
+                                                    "Handoff contract schema version (default 1)."
+                                                ),
+                                            },
+                                        },
+                                        "required": ["goal"],
+                                        "additionalProperties": False,
+                                        "description": (
+                                            "Optional structured delegation handoff contract "
+                                            "validated before creating a sub-agent session, "
+                                            "persisted immutably in session labels, and rendered "
+                                            "at the top of the worker's initial turn. Applies "
+                                            "only when creating a new session; rejected on "
+                                            "continuation sends."
+                                        ),
+                                    },
                                 },
                                 "required": ["input"],
                                 "additionalProperties": False,

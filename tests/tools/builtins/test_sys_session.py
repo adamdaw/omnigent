@@ -203,6 +203,7 @@ def test_send_schema_advertises_plain_string_and_purpose_object_args() -> None:
         "file_ids",
         "cost_budget",
         "routing_constraints",
+        "handoff",
     }
     assert "dispatch metadata" in object_schema["properties"]["purpose"]["description"]
     # The model property must say it is create-time-only and optional,
@@ -246,6 +247,7 @@ def test_send_schema_gates_harness_field_behind_allowlist_opt_in() -> None:
         "file_ids",
         "cost_budget",
         "routing_constraints",
+        "handoff",
     }
 
     # Opted in: a sub-agent whose executor.config.allowed_harnesses declares a
@@ -273,6 +275,7 @@ def test_send_schema_gates_harness_field_behind_allowlist_opt_in() -> None:
         "harness",
         "cost_budget",
         "routing_constraints",
+        "handoff",
     }
     object_schema = next(
         b
@@ -301,6 +304,7 @@ def test_send_schema_gates_harness_field_behind_allowlist_opt_in() -> None:
         "harness",
         "cost_budget",
         "routing_constraints",
+        "handoff",
     }
 
 
