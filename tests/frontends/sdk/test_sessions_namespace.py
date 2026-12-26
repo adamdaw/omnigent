@@ -1824,6 +1824,28 @@ def test_session_from_dict_metadata_compatibility(
     assert session.root_conversation_id is None
     assert session.kind == "default"
     assert session.sub_agent_name is None
+    assert session.pending_elicitations == []
+
+
+def test_session_from_dict_parses_pending_elicitations() -> None:
+    """``Session.from_dict`` preserves ``pending_elicitations`` dicts and filters junk."""
+    elicitation = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "elicit_1",
+        "method": "elicitation/create",
+        "params": {
+            "mode": "form",
+            "message": "Approve bash?",
+            "target_session_id": "conv_child_1",
+        },
+    }
+    session = Session.from_dict(
+        _session_response_body() | {"pending_elicitations": [elicitation, "not-a-dict", None]}
+    )
+    assert session.pending_elicitations == [elicitation]
+
+    legacy = Session.from_dict(_session_response_body())
+    assert legacy.pending_elicitations == []
 
 
 # ── set_labels() ─────────────────────────────────────────────────────

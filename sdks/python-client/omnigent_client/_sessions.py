@@ -222,6 +222,10 @@ class Session:
     :param usage_included: ``False`` when the snapshot was fetched with
         ``include_usage=false``, so ``total_cost_usd`` and
         ``usage_by_model`` are unknown rather than zero.
+    :param pending_elicitations: Outstanding ``response.elicitation_request``
+        event dicts parked on this session (and mirrored from descendant
+        sub-agents), replayed by clients on cold load because the live SSE
+        stream has no buffer. Empty when nothing is awaiting approval.
     """
 
     id: str
@@ -252,6 +256,7 @@ class Session:
     total_cost_usd: float | None = None
     usage_by_model: dict[str, dict[str, Any]] | None = None
     usage_included: bool = True
+    pending_elicitations: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
@@ -270,6 +275,7 @@ class Session:
         raw_updated_at = raw.get("updated_at")
         raw_cost = raw.get("total_cost_usd")
         usage_raw = raw.get("usage_by_model")
+        pending_elicitations_raw = raw.get("pending_elicitations", [])
         return cls(
             id=str(raw["id"]),
             agent_id=str(raw["agent_id"]),
@@ -299,6 +305,11 @@ class Session:
             usage_included=bool(raw.get("usage_included", True)),
             host_id=raw.get("host_id"),
             sandbox_status=raw.get("sandbox_status"),
+            pending_elicitations=(
+                [e for e in pending_elicitations_raw if isinstance(e, dict)]
+                if isinstance(pending_elicitations_raw, list)
+                else []
+            ),
         )
 
 

@@ -1243,6 +1243,68 @@ def _elicitation_resolve_session_id(sdk_event: object, fallback_session_id: str)
     return getattr(sdk_event, "target_session_id", None) or fallback_session_id
 
 
+def _parse_pending_elicitation_event(raw: object) -> object | None:
+    """Parse one raw ``Session.pending_elicitations`` dict into an event.
+
+    Mirrors the WebUI's cold-load snapshot replay: malformed or
+    forward-incompatible entries are skipped defensively so they never
+    break session attach.
+
+    :param raw: One element from ``Session.pending_elicitations``.
+    :returns: A validated :class:`ElicitationRequestEvent`, or ``None``.
+    """
+    if not isinstance(raw, dict):
+        return None
+    from pydantic import ValidationError
+
+    from omnigent.server.schemas import ElicitationRequestEvent
+
+    try:
+        return ElicitationRequestEvent.model_validate(raw)
+    except (ValidationError, TypeError):
+        _log.debug("Ignoring unparseable pending_elicitations entry: %r", raw)
+        return None
+
+
+def _replay_pending_elicitations(
+    session: _ReplSession,
+    snapshot: object | None,
+) -> int:
+    """Replay outstanding approval prompts from a session snapshot.
+
+    The live SSE stream has no replay buffer, so approvals emitted before
+    this REPL attached only arrive in ``snapshot.pending_elicitations``
+    (including mirrored child-session prompts stamped with
+    ``params.target_session_id``). Replaying them after history rendering
+    surfaces the prompt at the bottom of the terminal just like the WebUI.
+
+    :param session: Active REPL session receiving replayed events.
+    :param snapshot: Snapshot returned by ``client.sessions.get(...)``.
+    :returns: Number of valid pending elicitation events dispatched.
+    """
+    raw_pending = getattr(snapshot, "pending_elicitations", None)
+    if not isinstance(raw_pending, list) or not raw_pending:
+        return 0
+    dispatch = getattr(session, "_on_snapshot_elicitation", None) or getattr(
+        session, "_on_event", None
+    )
+    if not callable(dispatch):
+        return 0
+    seen_ids: set[str] = set()
+    replayed = 0
+    for raw in raw_pending:
+        ev = _parse_pending_elicitation_event(raw)
+        if ev is None:
+            continue
+        eid = getattr(ev, "elicitation_id", "")
+        if not eid or eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        dispatch(ev)
+        replayed += 1
+    return replayed
+
+
 def _server_event_to_sdk_event(event: object) -> object | None:
     """Translate a server-shape ``ServerStreamEvent`` into an SDK-shape event.
 
@@ -3793,6 +3855,10 @@ async def run_repl(
         from omnigent.server.schemas import ElicitationResolvedEvent
 
         if isinstance(event, ElicitationResolvedEvent):
+            if event.elicitation_id:
+                if len(_resolved_elicitation_ids) >= 256:
+                    _resolved_elicitation_ids.clear()
+                _resolved_elicitation_ids.add(event.elicitation_id)
             if approval_state.resolve_elsewhere(event.elicitation_id, event.action):
                 label = _resolved_elsewhere_label(event.action, event.reason)
                 host.output(
@@ -4151,18 +4217,7 @@ async def run_repl(
             return
 
         if isinstance(sdk_ev, _Elicit):
-            # A mirrored sub-agent prompt names the child session that
-            # parked on it via ``target_session_id``; resolve there so the
-            # verdict reaches the parked child rather than 404ing against
-            # the ancestor stream this event was relayed onto.
-            sid = _elicitation_resolve_session_id(
-                sdk_ev, getattr(session, "session_id", None) or ""
-            )
-            elicit_task = asyncio.create_task(
-                session._handle_elicitation(sid, sdk_ev),
-            )
-            _background_event_tasks.add(elicit_task)
-            elicit_task.add_done_callback(_background_event_tasks.discard)
+            _schedule_elicitation(sdk_ev, from_snapshot=False)
             if tape_entry is not None:
                 _maybe_log_tape_entry(tape_entry)
             return
@@ -4178,7 +4233,50 @@ async def run_repl(
                 _maybe_log_tape_entry(tape_entry)
             return
 
+    _elicitation_lock = asyncio.Lock()
+    _active_elicitation_ids: set[str] = set()
+    _resolved_elicitation_ids: set[str] = set()
+
+    def _schedule_elicitation(sdk_ev: object, *, from_snapshot: bool = False) -> None:
+        """Deduplicate and serialize approval prompts from SSE and snapshot replay."""
+        eid = getattr(sdk_ev, "elicitation_id", "")
+        if not eid:
+            return
+        if from_snapshot and eid in _resolved_elicitation_ids:
+            return
+        if not from_snapshot:
+            _resolved_elicitation_ids.discard(eid)
+        if eid in _active_elicitation_ids:
+            return
+        _active_elicitation_ids.add(eid)
+        # A mirrored sub-agent prompt names the child session that
+        # parked on it via ``target_session_id``; resolve there so the
+        # verdict reaches the parked child rather than 404ing against
+        # the ancestor stream this event was relayed onto.
+        sid = _elicitation_resolve_session_id(sdk_ev, getattr(session, "session_id", None) or "")
+
+        async def _run_serialized() -> None:
+            try:
+                async with _elicitation_lock:
+                    if eid in _resolved_elicitation_ids:
+                        return
+                    await session._handle_elicitation(sid, sdk_ev)
+            finally:
+                _active_elicitation_ids.discard(eid)
+
+        elicit_task = asyncio.create_task(_run_serialized())
+        _background_event_tasks.add(elicit_task)
+        elicit_task.add_done_callback(_background_event_tasks.discard)
+
+    def _render_snapshot_elicitation(event: object) -> None:
+        from omnigent_client._events import ElicitationRequest as _Elicit
+
+        sdk_ev = _server_event_to_sdk_event(event)
+        if isinstance(sdk_ev, _Elicit):
+            _schedule_elicitation(sdk_ev, from_snapshot=True)
+
     session._on_event = _render_session_event
+    session._on_snapshot_elicitation = _render_snapshot_elicitation  # type: ignore[attr-defined]
 
     def _maybe_log_tape_entry(entry: TapeEntry) -> None:
         """Write a tape entry to the JSONL log if the handle is open.
@@ -5867,8 +5965,9 @@ async def _attach_to_conversation(
     # Fail loud on a bad session id: _list_all_conversation_items
     # silently falls back to the legacy items endpoint (which returns
     # [] for missing conversations), hiding the 404 until first send.
+    snapshot: object | None = None
     if hasattr(session, "session_id"):
-        await client.sessions.get(conversation_id)
+        snapshot = await client.sessions.get(conversation_id)
 
     # Eagerly bind THIS REPL's runner and start the SSE pump so
     # turns posted from the web UI / another client stream into the
@@ -5897,6 +5996,7 @@ async def _attach_to_conversation(
         if redraw_screen:
             _clear_screen()
             host.output(fmt.welcome(ui_name, hints=WELCOME_HINTS))
+        _replay_pending_elicitations(session, snapshot)
         return
     session.reset()
     session.resume_from_response(last_response_id)
@@ -5947,6 +6047,10 @@ async def _attach_to_conversation(
                 llm,
             )
         host.update_context_usage(tokens, cw)
+
+    # Replay any outstanding approval prompts from the snapshot after
+    # history rendering so they appear at the bottom of the screen.
+    _replay_pending_elicitations(session, snapshot)
 
 
 @_cmd("/fork", "Fork the current conversation into a new session")
