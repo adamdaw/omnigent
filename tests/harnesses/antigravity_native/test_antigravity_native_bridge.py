@@ -1651,6 +1651,30 @@ def test_build_mcp_config_registers_omnigent_relay(tmp_path: Path) -> None:
     assert "sys_project_list" in server["enabledTools"]
     assert "sys_session_update" in server["enabledTools"]
     assert "sys_project_update" in server["enabledTools"]
+    # Regression: every native relay builtin tool (peer messaging, rename,
+    # inbox, scheduled tasks, skills, browser, UI) must be allowed by agy so
+    # tools advertised by serve-mcp are never rejected as "not enabled".
+    from omnigent.runner.tool_dispatch import _NATIVE_RELAY_BUILTIN_TOOLS
+
+    assert _NATIVE_RELAY_BUILTIN_TOOLS.issubset(set(server["enabledTools"]))
+    for expected in (
+        "sys_session_message",
+        "sys_session_rename",
+        "sys_session_link_pr",
+        "sys_user_inbox_list",
+        "sys_user_inbox_post",
+        "sys_scheduled_task_create",
+        "sys_scheduled_task_list",
+        "sys_scheduled_task_update",
+        "sys_scheduled_task_delete",
+        "sys_reminder_set",
+        "sys_read_inbox",
+        "sys_advise_models",
+        "load_skill",
+        "read_skill_file",
+        "ui_open_file",
+    ):
+        assert expected in server["enabledTools"]
     assert server["enabledTools"] == sorted(server["enabledTools"])
     assert server["env"]["TMPDIR"]
     # The relay's HOME and data dir are pinned to the runner's so its bridge-root

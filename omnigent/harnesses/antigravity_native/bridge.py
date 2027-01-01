@@ -369,42 +369,28 @@ _MCP_CONFIG_DIR = "config"
 _MCP_CONFIG_FILE = "mcp_config.json"
 _BRIDGE_CONFIG_FILE = "bridge.json"
 _MCP_SERVER_NAME = "omnigent"
-# agy auto-approves a relay tool when it is named in the server's ``enabledTools``
-# allowlist (agy's per-server MCP schema; mirrors cursor's ``autoApprove``).
-# Omnigent's own TOOL_CALL policy + elicitation gate still applies on the server
-# side, so auto-approving the agy-side MCP gate only avoids a hidden in-terminal
-# prompt blocking the call before Omnigent ever sees it.
-_AGY_ENABLED_TOOLS = [
-    "list_comments",
-    "sys_add_policy",
-    "sys_agent_download",
-    "sys_agent_get",
-    "sys_agent_list",
-    "sys_call_async",
-    "sys_cancel_async",
-    "sys_cancel_task",
-    "sys_list_models",
-    "sys_os_edit",
-    "sys_os_read",
-    "sys_os_shell",
-    "sys_os_write",
-    "sys_policy_registry",
-    "sys_project_list",
-    "sys_project_update",
-    "sys_session_close",
-    "sys_session_create",
-    "sys_session_get_history",
-    "sys_session_get_info",
-    "sys_session_list",
-    "sys_session_send",
-    "sys_session_update",
-    "sys_terminal_close",
-    "sys_terminal_launch",
-    "sys_terminal_list",
-    "sys_terminal_read",
-    "sys_terminal_send",
-    "update_comment",
-]
+# agy treats a server's ``enabledTools`` list as a strict allowlist (not just an
+# auto-approve hint): any tool advertised by ``serve-mcp`` that is omitted from
+# ``enabledTools`` fails with ``tool <name> is not enabled for server omnigent``.
+# Omnigent's own ``ToolManager(spec)`` + ``TOOL_CALL`` policy / elicitation gate
+# still governs which tools are advertised and allowed on the server side, so
+# derive the allowlist from the canonical ``_NATIVE_RELAY_BUILTIN_TOOLS`` set
+# rather than maintaining a drifting static copy.
+_AGY_LEGACY_OS_TOOLS = frozenset(
+    {
+        "sys_os_edit",
+        "sys_os_read",
+        "sys_os_shell",
+        "sys_os_write",
+    }
+)
+
+
+def _agy_enabled_tools() -> list[str]:
+    """Return the sorted Omnigent MCP tool allowlist for agy's ``mcp_config.json``."""
+    from omnigent.runner.tool_dispatch import _NATIVE_RELAY_BUILTIN_TOOLS
+
+    return sorted(_NATIVE_RELAY_BUILTIN_TOOLS | _AGY_LEGACY_OS_TOOLS)
 
 # Files copied from the user's real ``~/.gemini`` into the per-session isolated
 # Gemini dir for platforms whose agy auth provider uses file-backed credentials,
@@ -534,7 +520,7 @@ def build_mcp_config(
                     "--bridge-dir",
                     str(bridge_dir),
                 ],
-                "enabledTools": list(_AGY_ENABLED_TOOLS),
+                "enabledTools": _agy_enabled_tools(),
                 "env": {
                     "TMPDIR": os.environ.get("TMPDIR", "/tmp"),
                     # Pin the relay to the RUNNER's real home and data dir so its
