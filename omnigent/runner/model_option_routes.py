@@ -70,9 +70,15 @@ def register_model_option_routes(
 
     @app.get("/v1/sessions/{session_id}/models")
     async def get_session_models(session_id: str) -> JSONResponse:
+        from omnigent.models.model_override import load_pi_local_providers
+
+        pi_local_providers = await asyncio.to_thread(load_pi_local_providers)
+        extra: dict[str, object] = (
+            {"pi_local_providers": pi_local_providers} if pi_local_providers else {}
+        )
         spec = await _resolve_session_agent_spec(session_id)
         if spec is None:
-            return JSONResponse(status_code=200, content={"workers": {}})
+            return JSONResponse(status_code=200, content={"workers": {}, **extra})
         from omnigent.models.model_catalog import catalog_for_spec
 
         try:
@@ -83,8 +89,8 @@ def register_model_option_routes(
                 session_id,
                 extra={"session_id": session_id},
             )
-            return JSONResponse(status_code=200, content={"workers": {}})
-        return JSONResponse(status_code=200, content={"workers": catalog})
+            return JSONResponse(status_code=200, content={"workers": {}, **extra})
+        return JSONResponse(status_code=200, content={"workers": catalog, **extra})
 
     @app.get("/v1/sessions/{session_id}/codex-model-options")
     async def get_session_codex_model_options(session_id: str) -> JSONResponse:

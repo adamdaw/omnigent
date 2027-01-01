@@ -37,6 +37,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.orchestration import (
     _installed_native_harnesses,
+    _no_native_candidate_error,
     _pre_session_model_catalog,
 )
 from omnigent.server.smart_routing import (
@@ -1036,6 +1037,8 @@ def _host(
         (_host({"claude-native": True, "codex-native": "binary-missing"}), ["claude-native"]),
         (_host({"claude-native": "needs-auth", "codex-native": True}), ["codex-native"]),
         (_host({"claude-native": "version-too-low", "codex-native": False}), []),
+        (_host({"claude-native": "cli-unresponsive", "codex-native": True}), ["codex-native"]),
+        (_host({"claude-native": "tmux-unavailable", "codex-native": True}), ["codex-native"]),
         # An unreported harness can't be assumed installed.
         (_host({"claude-native": True}), ["claude-native"]),
         # Fails open: a host with no readiness map doesn't disable routing.
@@ -1048,6 +1051,35 @@ def test_installed_native_harnesses_follows_host_readiness(
     host: Host | None, expected: list[str]
 ) -> None:
     assert _installed_native_harnesses(host) == expected
+
+
+_NO_NATIVE_CLI = "No native CLI is installed on this host."
+_TMUX_REMEDY = (
+    "Native CLIs on this host need tmux 3.3 or newer. "
+    "Install or upgrade tmux on the host, then check the harness again."
+)
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        (
+            _host({"claude-native": "tmux-unavailable", "codex-native": "tmux-unavailable"}),
+            _TMUX_REMEDY,
+        ),
+        # The installed CLI is blocked by tmux, so tmux is still the remedy.
+        (
+            _host({"claude-native": "tmux-unavailable", "codex-native": "binary-missing"}),
+            _TMUX_REMEDY,
+        ),
+        (_host({"claude-native": "binary-missing", "codex-native": False}), _NO_NATIVE_CLI),
+        (None, _NO_NATIVE_CLI),
+    ],
+)
+def test_no_native_candidate_error_names_tmux_when_it_is_the_blocker(
+    host: Host | None, expected: str
+) -> None:
+    assert _no_native_candidate_error(host) == expected
 
 
 # ── Credential-provider gating ──────────────────────────────────────────────
@@ -2366,3 +2398,45 @@ def test_routed_spelling_types_a_managed_picker_row_verbatim() -> None:
         )
     finally:
         _orchestration._model_options_cache.pop("conv_managed", None)
+
+
+async def test_opted_in_external_without_judge_passes_create_gates() -> None:
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routing_backend import RoutingBackends
+
+    router = FakeRoutingClient(
+        RoutingResult(model="gpt-5-5", rationale="chosen", harness="codex-native")
+    )
+    caps = FakeCaps(
+        routing_client=router, routing_backends=RoutingBackends(external=router, non_gateway=True)
+    )
+    host = _host_reporting({"claude-native": False, "codex-native": False})
+    body = SimpleNamespace(
+        host_id="host_1",
+        smart_routing_message=ROUTING_MESSAGE,
+        cost_control_mode_override="on",
+        parent_session_id=None,
+        sub_agent_name=None,
+        harness_override=None,
+    )
+    with (
+        patch("omnigent.runtime._globals._caps", new=caps),
+        patch.object(orchestration, "_create_resolved_harness", return_value="claude-native"),
+        patch.object(
+            orchestration,
+            "_pre_session_model_catalog",
+            AsyncMock(return_value=dict(_OFF_GATEWAY_CATALOG)),
+        ),
+    ):
+        await orchestration._reject_ungatewayed_model_routing(
+            cast("Any", body),
+            cast("Any", _routing_request(host)),
+            "alice@example.com",
+            cast("Any", None),
+            cast("Any", None),
+        )
+        agent, model, verdict, error = await orchestration._resolve_native_smart_routing(
+            cast("Any", body), cast("Any", _routing_request(host)), "alice@example.com"
+        )
+    assert error is None and (agent, model) == ("codex-native-ui", "gpt-5-5")
+    assert verdict is not None and verdict["router_source"] == "external"

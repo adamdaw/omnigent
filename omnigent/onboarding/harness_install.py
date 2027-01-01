@@ -36,6 +36,7 @@ when the credentials file is absent — see ``ambient._claude_login_detected``.)
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -58,7 +59,10 @@ from omnigent.harnesses.opencode_native.client import (
     OPENCODE_MIN_VERSION,
 )
 from omnigent.inner import _proc
+from omnigent.inner._proc import run_isolated
 from omnigent.onboarding.provider_config import ANTHROPIC_FAMILY, GEMINI_FAMILY, OPENAI_FAMILY
+
+_logger = logging.getLogger(__name__)
 
 # Pi is not a configure-menu family (the menu is Claude + Codex), but the
 # first-run ``run`` flow falls back to it, so it has install metadata too.
@@ -692,7 +696,7 @@ def required_cli_for_harness(harness: str) -> HarnessInstallSpec | None:
     return _all_harness_install().get(key) if key is not None else None
 
 
-def missing_harness_cli(harness: str) -> HarnessInstallSpec | None:
+def missing_harness_cli(harness: str, timeout: float | None = None) -> HarnessInstallSpec | None:
     """Return a harness's required CLI spec when that CLI can't be used.
 
     Combines :func:`required_cli_for_harness` with the same probe
@@ -703,18 +707,46 @@ def missing_harness_cli(harness: str) -> HarnessInstallSpec | None:
     spawning a worker whose harness can never boot here, instead of letting
     the missing or incompatible binary surface as a lazy, generic turn failure.
 
+    A present binary whose ``--version`` probe times out is let through: the
+    probe is inconclusive, and the harness's own boot reports any real failure.
+    A present ``agy`` blocked by a locked login keyring is let through unprobed
+    for the same reason; its launch reports the keyring.
+
     :param harness: An executor harness identifier, e.g. ``"pi"`` or
         ``"claude-native"``.
+    :param timeout: Seconds to wait for the ``--version`` probe, e.g. ``10.0``
+        on the host launch path; ``None`` uses the default CLI probe budget.
     :returns: The :class:`HarnessInstallSpec` for a CLI-backed harness whose
         ``binary`` is not on ``PATH`` or is outside its supported version range;
-        ``None`` when the harness needs no CLI (SDK-based / unknown) or the
-        required binary is present and version-compatible.
+        ``None`` when the harness needs no CLI (SDK-based / unknown), the
+        required binary is present and version-compatible, or the binary is
+        present but its version probe timed out.
     """
     spec = required_cli_for_harness(harness)
     if spec is None:
         return None
     install_key = _all_harness_name_to_key().get(harness)
-    if install_key is not None and harness_cli_installed(install_key):
+    if install_key is None:
+        return spec
+    # A present agy blocked by the keyring is unverified, not missing: let it
+    # through like a timed-out probe; its launch reports the keyring reason.
+    if spec.binary == "agy" and harness_cli_binary(install_key) is not None:
+        keyring_reason = _agy_keyring_block_reason(spec)
+        if keyring_reason is not None:
+            _logger.warning(
+                "Letting %r through the CLI preflight unverified: %s", harness, keyring_reason
+            )
+            return None
+    try:
+        probe_timeout = _DEFAULT_CLI_PROBE_TIMEOUT_S if timeout is None else timeout
+        if harness_cli_installed(install_key, probe_timeout, raise_on_timeout=True):
+            return None
+    except subprocess.TimeoutExpired:
+        _logger.warning(
+            "%s --version did not respond; letting %r through the CLI preflight unverified",
+            spec.binary,
+            harness,
+        )
         return None
     return spec
 
@@ -755,6 +787,10 @@ def harness_setup_hint(harness: str | None) -> str:
                 )
         except (OSError, ValueError):
             pass
+        if resolve_cli_binary(spec.binary) is not None:
+            keyring_reason = _agy_keyring_block_reason(spec)
+            if keyring_reason is not None:
+                return keyring_reason
     if spec is not None and spec.package is None and spec.install_hint:
         login = ""
         if spec.login_args:
@@ -879,6 +915,8 @@ def _harness_cli_version_satisfies(
     spec: HarnessInstallSpec,
     binary: str,
     timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    raise_on_timeout: bool = False,
 ) -> bool:
     """Check *binary*'s ``--version`` against *spec*'s declared range.
 
@@ -889,10 +927,12 @@ def _harness_cli_version_satisfies(
 
     :param timeout: Seconds to wait for the ``--version`` subprocess before
         giving up, e.g. ``10.0`` on the readiness path.
+    :param raise_on_timeout: Re-raise :class:`subprocess.TimeoutExpired` so the
+        caller can tell an unanswered probe from an incompatible version.
     """
     if spec.min_version is None and spec.max_version_exclusive is None:
         return True
-    version = _harness_cli_version_string(spec, binary, timeout)
+    version = _harness_cli_version_string(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
     if version is None:
         return False
     try:
@@ -968,7 +1008,12 @@ def harness_cli_version_satisfies(key: str) -> bool:
     return _harness_cli_version_satisfies(spec, binary)
 
 
-def harness_cli_installed(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S) -> bool:
+def harness_cli_installed(
+    key: str,
+    timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    raise_on_timeout: bool = False,
+) -> bool:
     """Return whether the harness's CLI is present and meets its version range.
 
     "Installed" now means the CLI binary (:func:`resolve_cli_binary`) is
@@ -983,6 +1028,9 @@ def harness_cli_installed(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     :param timeout: Seconds to wait for the ``--version`` probe subprocess,
         e.g. ``10.0`` on the readiness path where a hung CLI must not stall
         the refresh.
+    :param raise_on_timeout: Raise :class:`subprocess.TimeoutExpired` when the
+        resolved binary's ``--version`` probe does not finish in *timeout*,
+        instead of reporting ``False``.
     :returns: ``True`` when the CLI resolves and is version-compatible;
         ``False`` when it doesn't resolve, the key has no associated CLI,
         or its version falls outside the declared range.
@@ -993,7 +1041,7 @@ def harness_cli_installed(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     binary = harness_cli_binary(key)
     if binary is None:
         return False
-    return _harness_cli_version_satisfies(spec, binary, timeout)
+    return _harness_cli_version_satisfies(spec, binary, timeout, raise_on_timeout=raise_on_timeout)
 
 
 def harness_cli_version(key: str) -> tuple[str | None, str | None]:
@@ -1033,10 +1081,30 @@ def _version_range_str(spec: HarnessInstallSpec) -> str | None:
     return f">={spec.min_version}, <{spec.max_version_exclusive}"
 
 
+def _agy_keyring_block_reason(spec: HarnessInstallSpec) -> str | None:
+    """Return why *spec*'s CLI must not be run now, or ``None``.
+
+    Only ``agy`` is gated: run against a locked Linux login keyring it stops
+    using the keyring for an hour (see
+    :func:`~omnigent.onboarding.gemini_auth.agy_probe_blocked_reason`).
+
+    :param spec: The install spec whose ``binary`` is about to be run.
+    :returns: The keyring reason for ``agy`` while it is blocked; ``None``
+        otherwise, and always for other CLIs.
+    """
+    if spec.binary != "agy":
+        return None
+    from omnigent.onboarding.gemini_auth import agy_probe_blocked_reason
+
+    return agy_probe_blocked_reason()
+
+
 def _harness_cli_version_string(
     spec: HarnessInstallSpec,
     binary: str,
     timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_S,
+    *,
+    raise_on_timeout: bool = False,
 ) -> str | None:
     """Return the parsed, normalized version string from *binary* ``--version``.
 
@@ -1046,6 +1114,8 @@ def _harness_cli_version_string(
 
     :param timeout: Seconds to wait for the ``--version`` subprocess, e.g.
         :data:`READINESS_CLI_PROBE_TIMEOUT_S` on the readiness path.
+    :param raise_on_timeout: Re-raise :class:`subprocess.TimeoutExpired`
+        instead of returning ``None``.
     """
     probe_cwd = _cli_probe_cwd()
     if probe_cwd is not None and not os.path.isabs(binary):
@@ -1059,16 +1129,24 @@ def _harness_cli_version_string(
             cached = _VERSION_PROBE_CACHE.get(sig)
         if cached is not None and time.monotonic() < cached[1]:
             return cached[0]
+    # Every caller's agy --version funnels through here; don't meet a locked keyring.
+    blocked_reason = _agy_keyring_block_reason(spec)
+    if blocked_reason is not None:
+        _logger.warning("Skipping %s --version: %s", spec.binary, blocked_reason)
+        return None
     try:
-        completed = subprocess.run(
+        completed = run_isolated(
             [binary, "--version"],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
-            check=False,
             cwd=probe_cwd,
         )
+    except subprocess.TimeoutExpired:
+        if raise_on_timeout:
+            raise
+        return None
     except (OSError, subprocess.SubprocessError):
         return None
     # Failed launchers can print a runtime version, not the CLI's version.
@@ -1377,7 +1455,8 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
         the readiness path where a hung CLI must not stall the refresh.
     :returns: ``True`` when the CLI reports a usable login; ``False`` when the
         key has no status command, the CLI binary is missing, the status
-        process failed to spawn, or the CLI reports no login.
+        process failed to spawn, the CLI reports no login, or a locked login
+        keyring blocks ``agy`` (uncached, so it re-probes after unlock).
     """
     spec = harness_install_spec(key)
     if spec is None or spec.status_args is None:
@@ -1399,10 +1478,14 @@ def harness_cli_logged_in(key: str, timeout: float = _DEFAULT_CLI_PROBE_TIMEOUT_
     with _PROBE_CACHE_LOCK:
         if time.monotonic() < _LOGIN_PROBE_CACHE.get(cache_key, 0.0):
             return True
+    # Menu status rows reach `agy models` past a cached --version; gate it too.
+    blocked_reason = _agy_keyring_block_reason(spec)
+    if blocked_reason is not None:
+        _logger.warning("Skipping %s login status: %s", spec.binary, blocked_reason)
+        return False
     try:
-        result = subprocess.run(
+        result = run_isolated(
             [binary, *spec.status_args],
-            check=False,
             timeout=timeout,
             # Concurrent probes must not change or restore a shared terminal's input mode.
             stdin=subprocess.DEVNULL,

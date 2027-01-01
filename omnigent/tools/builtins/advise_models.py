@@ -7,10 +7,8 @@ Omnigent server intercepts the ``tools/call`` in
 :func:`~omnigent.server.routes.sessions._handle_advise_models_mcp`
 before the MCP proxy ever reaches the runner.
 
-The tool is registered by ``ToolManager`` when:
-- ``tools.agents`` is declared in the spec, AND
-- ``RuntimeCaps.routing_client`` is configured (a server ``llm:`` block, or a
-  ``routing.provider=external`` block).
+The tool is registered for agents with ``spawn: true``. The server reports
+``router_on: false`` when routing is unavailable.
 """
 
 from __future__ import annotations
@@ -50,7 +48,7 @@ class SysAdviseModelsTool(Tool):
             "for, plus an optional model list to constrain the pick. "
             "Returns one {agent, model, rationale} entry per agent entry. "
             "Use the returned model as args.model in sys_session_send. "
-            "Advisory only. Available when model routing is configured."
+            "Advisory only. Returns router_on=false when model routing is unavailable."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -120,6 +118,80 @@ class SysAdviseModelsTool(Tool):
                                         "description": (
                                             "Full task description — the text you will "
                                             "send to the workers as args.input."
+                                        ),
+                                    },
+                                    "purpose": {
+                                        "type": "string",
+                                        "description": (
+                                            "Optional task purpose ('implement', 'review', "
+                                            "'explore', 'search'). When 'review' is paired "
+                                            "with implementer identity, cross-vendor reviewer "
+                                            "independence is enforced."
+                                        ),
+                                    },
+                                    "require_cross_vendor_review": {
+                                        "type": "boolean",
+                                        "description": (
+                                            "Hard constraint: require the recommended reviewer "
+                                            "to use a different model vendor family than the "
+                                            "implementer."
+                                        ),
+                                    },
+                                    "implementer_model": {
+                                        "type": "string",
+                                        "description": (
+                                            "Model id used by the implementer, for cross-vendor "
+                                            "review enforcement."
+                                        ),
+                                    },
+                                    "implementer_harness": {
+                                        "type": "string",
+                                        "description": (
+                                            "Harness used by the implementer when its model id "
+                                            "is not known."
+                                        ),
+                                    },
+                                    "implementer_vendor": {
+                                        "type": "string",
+                                        "description": (
+                                            "Explicit implementer vendor family (e.g. "
+                                            "'anthropic', 'openai', 'google')."
+                                        ),
+                                    },
+                                    "allowed_vendors": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "description": (
+                                            "Hard allowlist of permitted model vendor families."
+                                        ),
+                                    },
+                                    "disallowed_vendors": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "description": (
+                                            "Hard denylist of forbidden model vendor families."
+                                        ),
+                                    },
+                                    "disallowed_models": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                        "description": (
+                                            "Models excluded by prior failures or escalation."
+                                        ),
+                                    },
+                                    "prior_model_attempts": {
+                                        "type": "object",
+                                        "additionalProperties": {"type": "integer"},
+                                        "description": (
+                                            "Prior attempt count per model id for enforcing "
+                                            "max_same_model_retries."
+                                        ),
+                                    },
+                                    "max_same_model_retries": {
+                                        "type": "integer",
+                                        "description": (
+                                            "Maximum retries allowed on the same model "
+                                            "(default 1 when prior_model_attempts is provided)."
                                         ),
                                     },
                                 },

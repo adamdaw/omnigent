@@ -202,6 +202,8 @@ def test_send_schema_advertises_plain_string_and_purpose_object_args() -> None:
         "reasoning_effort",
         "file_ids",
         "cost_budget",
+        "routing_constraints",
+        "handoff",
     }
     assert "dispatch metadata" in object_schema["properties"]["purpose"]["description"]
     # The model property must say it is create-time-only and optional,
@@ -244,6 +246,8 @@ def test_send_schema_gates_harness_field_behind_allowlist_opt_in() -> None:
         "reasoning_effort",
         "file_ids",
         "cost_budget",
+        "routing_constraints",
+        "handoff",
     }
 
     # Opted in: a sub-agent whose executor.config.allowed_harnesses declares a
@@ -270,6 +274,8 @@ def test_send_schema_gates_harness_field_behind_allowlist_opt_in() -> None:
         "file_ids",
         "harness",
         "cost_budget",
+        "routing_constraints",
+        "handoff",
     }
     object_schema = next(
         b
@@ -297,6 +303,8 @@ def test_send_schema_gates_harness_field_behind_allowlist_opt_in() -> None:
         "file_ids",
         "harness",
         "cost_budget",
+        "routing_constraints",
+        "handoff",
     }
 
 
@@ -1440,6 +1448,8 @@ def test_session_list_schema_exposes_bounded_pagination() -> None:
     assert properties["cursor"]["type"] == "string"
     # Trigger-template managers pass it to find workers they archived.
     assert properties["include_archived"]["type"] == "boolean"
+    # Own sessions by default; other users' shared sessions only on request.
+    assert properties["visibility"]["enum"] == ["mine", "shared", "all"]
 
 
 def test_close_unknown_conversation_id_returns_not_found(

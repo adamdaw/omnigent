@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import weakref
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 from fastapi import (
@@ -69,6 +71,7 @@ from omnigent.server.routes._content_type import (
     require_json_content_type,
 )
 from omnigent.server.routes._sessions.common import (
+    _CLAUDE_NATIVE_EDIT_TOOLS,
     _EVALUATE_HOOK_ELICITATION_ID_RE,
     _TURN_ACTOR_LABEL,
     _llm_response_denied_turns,
@@ -117,8 +120,66 @@ from omnigent.stores.policy_store import PolicyStore
 _NATIVE_POLICY_VENDORS: dict[str, str] = {"antigravity": "agy"}
 
 
+# Serializes same-session policy-engine builds: each build seeds declared label initial
+# values with a read-then-write that can overwrite a value an evaluation already updated.
+# custom-lint: disable-next=workspace-scoped-cache -- lock; collision only serializes
+_policy_engine_build_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _policy_engine_build_lock(session_id: str) -> asyncio.Lock:
+    """
+    Return the lock serializing policy-engine builds for one session.
+
+    Get-or-create is race-free because there is no ``await`` between the
+    lookup and the insert (single event loop). Entries disappear once no
+    caller holds the lock.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :returns: The :class:`asyncio.Lock` shared by concurrent builds for ``session_id``.
+    """
+    lock = _policy_engine_build_locks.get(session_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _policy_engine_build_locks[session_id] = lock
+    return lock
+
+
+async def _build_policy_engine_serialized(
+    session_id: str,
+    build: Callable[..., PolicyEngine],
+    *args: Any,
+) -> PolicyEngine:
+    """
+    Run ``build`` on a worker thread while holding the session's build lock.
+
+    The locked build runs in its own task behind :func:`asyncio.shield`, so a
+    cancelled request keeps the lock until its worker thread finishes instead of
+    letting the next same-session build overlap it.
+
+    :param session_id: Omnigent conversation id being evaluated, e.g. ``"conv_abc123"``.
+    :param build: Synchronous engine factory, e.g. the handler's ``_build_engine``.
+    :param args: Positional arguments for ``build``.
+    :returns: The built :class:`PolicyEngine`.
+    """
+
+    async def locked_build() -> PolicyEngine:
+        async with _policy_engine_build_lock(session_id):
+            return await asyncio.to_thread(build, *args)
+
+    task = asyncio.ensure_future(locked_build())
+    # Retrieve the outcome even if the caller was cancelled, so a failure isn't reported as
+    # an unretrieved task exception.
+    task.add_done_callback(lambda done: done.cancelled() or done.exception())
+    return await asyncio.shield(task)
+
+
 def _no_policy_allow_body(
-    caps: RuntimeCaps, session_id: str, policy_store: PolicyStore | None
+    caps: RuntimeCaps,
+    session_id: str,
+    policy_store: PolicyStore | None,
+    root_session_id: str | None = None,
 ) -> dict[str, object]:
     """Build the ALLOW body for an evaluation where no policies apply.
 
@@ -130,6 +191,8 @@ def _no_policy_allow_body(
     :param caps: The server's runtime caps.
     :param session_id: The evaluated session, e.g. ``"conv_abc123"``.
     :param policy_store: The policy store the no-policy answer read.
+    :param root_session_id: The session's tree root, e.g. ``"conv_root"``,
+        whose inherited policy list the answer also read.
     :returns: The response body, e.g.
         ``{"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 42.5}``.
     """
@@ -146,7 +209,7 @@ def _no_policy_allow_body(
         _logger.warning("native hook allow-cache window %r is not finite; not caching", seconds)
         return body
     seconds = min(seconds, MAX_ALLOW_CACHE_SECONDS)
-    seconds -= policy_specs_cache_age(session_id, policy_store)
+    seconds -= policy_specs_cache_age(session_id, policy_store, root_session_id)
     if seconds > 0:
         body[ALLOW_CACHE_FIELD] = seconds
     return body
@@ -415,6 +478,14 @@ def register_hooks_routes(
             and tool_input
         ):
             extras["exit_plan_mode"] = tool_input
+        # The full input lets the UI show an edit as a diff; content_preview is truncated.
+        if (
+            is_claude
+            and tool_name in _CLAUDE_NATIVE_EDIT_TOOLS
+            and isinstance(tool_input, dict)
+            and tool_input
+        ):
+            extras["file_edit"] = {"tool_name": tool_name, "tool_input": tool_input}
         asking_name = native_agent.display_name if native_agent is not None else hook_label
         asking_vendor = (
             _NATIVE_POLICY_VENDORS.get(native_agent.key, native_agent.key)
@@ -905,7 +976,9 @@ def register_hooks_routes(
                 content=json.dumps({"result": "POLICY_ACTION_ALLOW"}),
                 media_type="application/json",
             )
-        agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+        # A native harness calls this hook once per tool call. Keep the
+        # synchronous store reads below off the event loop shared by all sessions.
+        agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
         if agent is None:
             # No agent — no policies. Return unspecified (pass-through).
             return Response(
@@ -913,8 +986,13 @@ def register_hooks_routes(
                 media_type="application/json",
             )
 
-        loaded = _sf.get_agent_cache().load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        # Warm-cache loads are in-memory; the thread hop covers the cold path
+        # that extracts the bundle from disk.
+        loaded = await asyncio.to_thread(
+            _sf.get_agent_cache().load,
+            agent.id,
+            agent.bundle_location,
+            expand_env=agent.operator_authored,
         )
 
         _caps = _sf.get_caps()
@@ -941,7 +1019,11 @@ def register_hooks_routes(
             conversation=conv,
         ):
             return Response(
-                content=json.dumps(_no_policy_allow_body(_caps, session_id, policy_store)),
+                content=json.dumps(
+                    _no_policy_allow_body(
+                        _caps, session_id, policy_store, conv.root_conversation_id
+                    )
+                ),
                 media_type="application/json",
             )
 
@@ -979,7 +1061,8 @@ def register_hooks_routes(
                 host_connection=_host_conn,
             )
 
-        engine = _build_engine(conv)
+        # The build makes several synchronous store reads.
+        engine = await _build_policy_engine_serialized(session_id, _build_engine, conv)
         # Use the turn-initiating human's identity (persisted at forward time)
         # so per-user policies gate on the correct actor even when the HTTP
         # caller is the runner's service-account credential.  Falls back to
@@ -1033,7 +1116,9 @@ def register_hooks_routes(
                 deciding_policy = result.deciding_policy
                 assert deciding_policy is not None
                 async with _native_ask_gate_lock(session_id, deciding_policy):
-                    engine = _build_engine()
+                    # The build lock is taken after the gate lock and never held
+                    # while waiting for it, so the two can't deadlock.
+                    engine = await _build_policy_engine_serialized(session_id, _build_engine)
                     result = await engine.evaluate(ctx, read_only=is_read_only)
                     if result.action == PolicyAction.ASK and phase in (
                         Phase.TOOL_CALL,
@@ -1112,6 +1197,8 @@ def register_hooks_routes(
             resp_body["reason"] = result.reason
         if result.data is not None:
             resp_body["data"] = result.data
+        if result.context:
+            resp_body["context"] = result.context
         # Tag the audit envelope with the decision so a DENY/ASK is debuggable
         # (a deny returns HTTP 200, so status alone can't tell you the verdict).
         add_audit_attrs(
@@ -1250,7 +1337,7 @@ def register_hooks_routes(
         )
         if result is None:
             return Response(status_code=status.HTTP_200_OK)
-        if result.action == "decline":
+        if result.action == "decline" and codex_request.interrupts_on_decline:
             # Explicit user decline: interrupt Codex before returning the
             # deny response, same as the Claude-native path. The await
             # ensures the abort signal reaches Codex before it processes
@@ -1693,15 +1780,26 @@ def register_hooks_routes(
             media_type="application/json",
         )
 
-    async def _route_subagent_catalog(session_id: str) -> dict[str, list[str]] | None:
+    async def _route_subagent_catalog(
+        session_id: str,
+    ) -> (
+        tuple[
+            dict[str, list[str]] | None,
+            dict[str, bool] | None,
+            dict[str, bool] | None,
+            dict[str, list[str]] | None,
+        ]
+        | None
+    ):
         """
-        Fetch the session's live model catalog for subagent routing.
+        Fetch the session's live model catalog, verification provenance, and
+        runner-local Pi providers from the target runner.
 
         :param session_id: Parent session/conversation id.
-        :returns: Worker → servable model ids, or ``None`` when the runner
-            is unreachable (callers fall back to the static table).
+        :returns: ``(catalog, ordering, verified, pi_local_providers)``, or
+            ``None`` when the runner is unreachable.
         """
-        from omnigent.server.smart_routing import fetch_runner_models
+        from omnigent.server import smart_routing as _smart_routing
 
         try:
             runner_client = await _get_runner_client(
@@ -1709,7 +1807,15 @@ def register_hooks_routes(
             )
             if runner_client is None:
                 return None
-            return await fetch_runner_models(session_id, runner_client)
+            if (
+                _smart_routing.fetch_runner_models_with_ordering
+                is not _smart_routing._DEFAULT_FETCH_RUNNER_MODELS_WITH_ORDERING
+            ):
+                ordered = await _smart_routing.fetch_runner_models_with_ordering(
+                    session_id, runner_client
+                )
+                return (ordered[0], ordered[1], None, None) if ordered is not None else None
+            return await _smart_routing.fetch_runner_catalog_for_routing(session_id, runner_client)
         except Exception:
             _logger.debug(
                 "route-subagent: live catalog unavailable for session=%s",
@@ -1805,8 +1911,8 @@ def register_hooks_routes(
                 conversation_store.get_conversation, conv.parent_conversation_id
             )
         if conv is None or not subagent_routing_enabled(conv.subagent_routing_override):
-            # Allowed unchanged, and deliberately not persisted: an
-            # unrouted spawn is not a decision worth a transcript item.
+            # Automatic model selection is off, but caller-supplied hard
+            # constraints must still be enforced before allowing the spawn.
             _logger.info(
                 "route-subagent: subagent routing disabled for session=%s harness=%s",
                 session_id,
@@ -1816,6 +1922,24 @@ def register_hooks_routes(
                 action="allow",
                 rationale="subagent routing disabled for this session",
             )
+            disabled_constraints = route_request.constraints
+            if disabled_constraints is not None and not disabled_constraints.is_empty:
+                from omnigent.runner.subagent_routing import _enforce_decision_constraints
+
+                if conv is not None and conv.host_id:
+                    host_registry = getattr(request.app.state, "host_registry", None)
+                    conn = host_registry.get(conv.host_id) if host_registry is not None else None
+                    hello = getattr(conn, "hello", None) if conn is not None else None
+                    configured = getattr(hello, "configured_harnesses", None)
+                    if isinstance(configured, dict):
+                        from dataclasses import replace as _dc_replace
+
+                        disabled_constraints = _dc_replace(
+                            disabled_constraints, configured_harnesses=configured
+                        )
+                unrouted = _enforce_decision_constraints(
+                    route_request, unrouted, disabled_constraints
+                )
             return Response(
                 content=json.dumps(unrouted.to_payload()),
                 media_type="application/json",
@@ -1836,15 +1960,43 @@ def register_hooks_routes(
         # Offer the live catalog: the static table lags model generations, and
         # a pick the workspace serves must not look unservable and get
         # substituted down a tier.
-        catalog = await _route_subagent_catalog(session_id)
+        catalog_result = await _route_subagent_catalog(session_id)
+        catalog, catalog_ordering, catalog_verified, pi_local_providers = catalog_result or (
+            None,
+            None,
+            None,
+            None,
+        )
+        # Attach host readiness when the session is bound to a live host so
+        # hard availability constraints reject unready harnesses before spawn.
+        hook_constraints = route_request.constraints
+        if conv.host_id:
+            host_registry = getattr(request.app.state, "host_registry", None)
+            conn = host_registry.get(conv.host_id) if host_registry is not None else None
+            hello = getattr(conn, "hello", None) if conn is not None else None
+            configured = getattr(hello, "configured_harnesses", None)
+            if isinstance(configured, dict):
+                from dataclasses import replace as _dc_replace
+
+                from omnigent.server.routing_constraints import RoutingConstraints
+
+                hook_constraints = (
+                    _dc_replace(hook_constraints, configured_harnesses=configured)
+                    if hook_constraints is not None
+                    else RoutingConstraints(configured_harnesses=configured)
+                )
         decision = await resolve_subagent_route(
             session_id,
             route_request,
             caps=get_caps(),
             catalog=catalog,
+            catalog_ordering=catalog_ordering,
+            catalog_verified=catalog_verified,
+            pi_local_providers=pi_local_providers,
             cross_harness=cross_harness,
             gateway_backed=gateway_backed,
             allow_static_fallback=gateway_backed,
+            constraints=hook_constraints,
             persist=store_persister(session_id, conversation_store),
         )
         return Response(
@@ -1952,6 +2104,42 @@ def register_hooks_routes(
             else True
         )
 
+        turn_constraints = None
+        if conv is not None and conv.labels:
+            from omnigent.runner.subagent_routing import parse_routing_constraints_label
+
+            try:
+                turn_constraints = parse_routing_constraints_label(conv.labels)
+            except ValueError as exc:
+                # Return HTTP 200 action="deny" (not HTTP 400) so the runner
+                # relay preserves the denial rather than treating an HTTP error
+                # as a fail-open transport outage.
+                from omnigent.runner.turn_routing import TurnRouteDecision
+
+                denied = TurnRouteDecision(
+                    action="deny",
+                    rationale=f"Invalid persisted routing constraints on session: {exc}",
+                    terminal=False,
+                    constrained=True,
+                )
+                return Response(
+                    content=json.dumps(denied.to_payload()),
+                    media_type="application/json",
+                )
+        if turn_constraints is not None and not turn_constraints.is_empty and conv is not None:
+            host_id = conv.host_id or (parent.host_id if parent is not None else None)
+            if host_id:
+                host_registry = getattr(request.app.state, "host_registry", None)
+                conn = host_registry.get(host_id) if host_registry is not None else None
+                hello = getattr(conn, "hello", None) if conn is not None else None
+                configured = getattr(hello, "configured_harnesses", None)
+                if isinstance(configured, dict):
+                    from dataclasses import replace as _dc_replace
+
+                    turn_constraints = _dc_replace(
+                        turn_constraints, configured_harnesses=configured
+                    )
+
         async def _route(
             harness: str | None, prompt: str
         ) -> tuple[str | None, dict[str, Any] | None]:
@@ -1963,6 +2151,7 @@ def register_hooks_routes(
                 catalog=catalog,
                 gateway_backed=turn_gateway_backed,
                 allow_static_fallback=turn_gateway_backed,
+                constraints=turn_constraints,
             )
 
         async def _pin(model: str) -> bool:
@@ -2041,6 +2230,7 @@ def register_hooks_routes(
             pin=_pin,
             persist=_persist,
             record_decline=_record_decline,
+            constraints=turn_constraints,
         )
         _logger.info(
             "route-turn: session=%s harness=%s live_model=%s pinned=%s action=%s model=%s",

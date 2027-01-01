@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -72,7 +73,7 @@ ROUTING_REQUEST_TIMEOUT_S = 9.0
 # ── Model lists per harness family ──────────────────────────────────────────
 #
 # Ordered cheapest → most powerful within each family. Live per-session catalogs
-# win wherever one is in reach (:func:`fetch_runner_models`); this table is the
+# win wherever one is in reach (:func:`fetch_runner_models_with_ordering`); this table is the
 # fallback, so a stale entry pushes a router pick through the substitution path.
 # The ids themselves are owned records in :mod:`omnigent.models.model_fallbacks`.
 
@@ -168,7 +169,7 @@ def catalog_models_for_harness(
     shares the family, then — only for the session's own harness — the
     ``"self"`` row.
 
-    :param catalog: :func:`fetch_runner_models` result, or ``None``.
+    :param catalog: Worker-to-model mapping from runner discovery, or ``None``.
     :param harness: Harness id whose models are wanted, e.g.
         ``"claude-native"``.
     :param allow_self: ``True`` when *harness* is the catalog session's own
@@ -176,27 +177,57 @@ def catalog_models_for_harness(
     :returns: Servable model ids, or ``None`` when the catalog has no row
         for this harness.
     """
+    worker = catalog_worker_for_harness(catalog, harness, allow_self=allow_self)
+    return list(catalog[worker]) if catalog and worker is not None else None
+
+
+def catalog_worker_for_harness_any(
+    worker_keys: Iterable[str] | None,
+    harness: str,
+    *,
+    allow_self: bool = False,
+) -> str | None:
+    """Find the worker row matching *harness* even when its model list is empty."""
+    if not worker_keys:
+        return None
+    keys = list(worker_keys)
+    if harness in keys:
+        return harness
+    family = _HARNESS_FAMILY.get(harness)
+    for worker in keys:
+        worker_harness = _WORKER_NAME_TO_HARNESS.get(worker)
+        if worker_harness is not None and (
+            worker_harness == harness
+            or (family is not None and _HARNESS_FAMILY.get(worker_harness) == family)
+        ):
+            return worker
+    return "self" if allow_self and "self" in keys else None
+
+
+def catalog_worker_for_harness(
+    catalog: Mapping[str, list[str]] | None,
+    harness: str,
+    *,
+    allow_self: bool = False,
+) -> str | None:
+    """Find the worker row selected for a harness."""
     if not catalog:
         return None
-    own = catalog.get(harness)
-    if own:
-        return list(own)
+    if catalog.get(harness):
+        return harness
     family = _HARNESS_FAMILY.get(harness)
-    for worker, worker_models in catalog.items():
-        if not worker_models:
-            continue
+    for worker, models in catalog.items():
         worker_harness = _WORKER_NAME_TO_HARNESS.get(worker)
-        if worker_harness is None:
-            continue
-        if worker_harness == harness or (
-            family is not None and _HARNESS_FAMILY.get(worker_harness) == family
+        if (
+            models
+            and worker_harness is not None
+            and (
+                worker_harness == harness
+                or (family is not None and _HARNESS_FAMILY.get(worker_harness) == family)
+            )
         ):
-            return list(worker_models)
-    if allow_self:
-        own_models = catalog.get("self")
-        if own_models:
-            return list(own_models)
-    return None
+            return worker
+    return "self" if allow_self and catalog.get("self") else None
 
 
 def failure_detail(exc: BaseException) -> str:
@@ -303,15 +334,25 @@ def _catalog_wire_apis(raw: object) -> frozenset[ModelWireAPI]:
 #: stale for hours", not for freshness per turn.
 RUNNER_CATALOG_TTL_S = 300.0
 
-#: session id → (monotonic deadline, catalog). Process-local, like every other
+
+@dataclass(frozen=True)
+class _RunnerCatalogSnapshot:
+    """Parsed runner catalog plus per-worker verification and local pi providers."""
+
+    models: dict[str, list[_RunnerModel]]
+    verified: dict[str, bool]
+    pi_local_providers: dict[str, list[str]] = field(default_factory=dict)
+
+
+#: session id → (monotonic deadline, snapshot). Process-local, like every other
 #: runner-derived overlay cache on the server.
-_runner_catalog_cache: WorkspaceScopedCache[str, tuple[float, dict[str, list[_RunnerModel]]]] = (
+_runner_catalog_cache: WorkspaceScopedCache[str, tuple[float, _RunnerCatalogSnapshot]] = (
     WorkspaceScopedCache()
 )
 
 #: Single-flight per session, so a burst of turns costs one runner round trip.
 _runner_catalog_inflight: WorkspaceScopedCache[
-    str, asyncio.Task[dict[str, list[_RunnerModel]] | None]
+    str, asyncio.Task[_RunnerCatalogSnapshot | None]
 ] = WorkspaceScopedCache()
 
 
@@ -346,6 +387,33 @@ async def prefetch_runner_catalog(
     await _fetch_runner_catalog(session_id, runner_client)
 
 
+async def _fetch_runner_catalog_snapshot(
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+) -> _RunnerCatalogSnapshot | None:
+    """Return this session's runner catalog snapshot, from cache when warm."""
+    cached = _runner_catalog_cache.get(session_id)
+    if cached is not None:
+        deadline, snapshot = cached
+        if time.monotonic() < deadline:
+            return snapshot
+        _runner_catalog_cache.pop(session_id, None)
+    inflight = _runner_catalog_inflight.get(session_id)
+    if inflight is None:
+        inflight = asyncio.ensure_future(_load_runner_catalog(session_id, runner_client))
+        _runner_catalog_inflight[session_id] = inflight
+        inflight.add_done_callback(
+            lambda _task, sid=session_id: _runner_catalog_inflight.pop(sid, None)
+        )
+    snapshot = await asyncio.shield(inflight)
+    # Do not cache a transient ``workers: {}`` snapshot solely because
+    # ``pi_local_providers`` is present: a booting runner whose worker catalog
+    # is not ready yet must stay re-fetchable rather than pin empty workers.
+    if snapshot is not None and (snapshot.models or any(snapshot.verified.values())):
+        _runner_catalog_cache[session_id] = (time.monotonic() + RUNNER_CATALOG_TTL_S, snapshot)
+    return snapshot
+
+
 async def _fetch_runner_catalog(
     session_id: str,
     runner_client: httpx.AsyncClient,
@@ -361,39 +429,45 @@ async def _fetch_runner_catalog(
     :param runner_client: Async HTTP client pointed at the runner.
     :returns: Worker names mapped to ordered model metadata, or ``None``.
     """
-    cached = _runner_catalog_cache.get(session_id)
-    if cached is not None:
-        deadline, catalog = cached
-        if time.monotonic() < deadline:
-            return catalog
-        _runner_catalog_cache.pop(session_id, None)
-    inflight = _runner_catalog_inflight.get(session_id)
-    if inflight is None:
-        inflight = asyncio.ensure_future(_load_runner_catalog(session_id, runner_client))
-        _runner_catalog_inflight[session_id] = inflight
-        inflight.add_done_callback(
-            lambda _task, sid=session_id: _runner_catalog_inflight.pop(sid, None)
-        )
-    catalog = await asyncio.shield(inflight)
-    if catalog:
-        _runner_catalog_cache[session_id] = (time.monotonic() + RUNNER_CATALOG_TTL_S, catalog)
-    return catalog
+    snapshot = await _fetch_runner_catalog_snapshot(session_id, runner_client)
+    if snapshot is None or not snapshot.models:
+        return None
+    return snapshot.models
+
+
+def _parse_pi_local_providers(raw: object) -> dict[str, list[str]]:
+    """Parse runner-reported ``pi_local_providers`` (preserving empty lists)."""
+    if not isinstance(raw, dict):
+        return {}
+    parsed: dict[str, list[str]] = {}
+    for provider_name, model_ids in raw.items():
+        if not isinstance(provider_name, str) or not provider_name:
+            continue
+        if not isinstance(model_ids, list):
+            continue
+        parsed[provider_name] = [
+            model_id for model_id in model_ids if isinstance(model_id, str) and model_id
+        ]
+    return parsed
 
 
 async def _load_runner_catalog(
     session_id: str,
     runner_client: httpx.AsyncClient,
-) -> dict[str, list[_RunnerModel]] | None:
+) -> _RunnerCatalogSnapshot | None:
     """Fetch live model availability from the runner's ``/v1/sessions/{id}/models`` endpoint.
 
-    Parses the ``sys_list_models``-shaped catalog while retaining compatibility
-    metadata. Models with provider-relative cost metadata are ordered economy →
-    standard → premium; catalog order remains the deterministic tie-breaker.
+    Parses the ``sys_list_models``-shaped catalog while retaining compatibility,
+    verification provenance (missing ``verified`` defaults to ``False``), and
+    runner-local ``pi_local_providers``. Models with provider-relative cost
+    metadata are ordered economy → standard → premium; catalog order remains
+    the deterministic tie-breaker.
 
     :param session_id: Session/conversation identifier.
     :param runner_client: Async HTTP client pointed at the runner.
-    :returns: Worker names mapped to ordered model metadata, or ``None`` when
-        the endpoint is unavailable or the response cannot be parsed.
+    :returns: Snapshot with worker models, per-worker ``verified`` flags, and
+        runner-local ``pi_local_providers``, or ``None`` when the endpoint is
+        unavailable or the response cannot be parsed.
     """
     import httpx as _httpx
 
@@ -401,23 +475,35 @@ async def _load_runner_catalog(
         resp = await runner_client.get(f"/v1/sessions/{session_id}/models", timeout=5.0)
         resp.raise_for_status()
         payload = resp.json()
-    except (_httpx.HTTPError, ValueError, KeyError):
+    except (_httpx.HTTPError, ValueError, KeyError, AttributeError):
         _logger.debug(
             "fetch_runner_models: runner request failed for session=%s", session_id, exc_info=True
         )
         return None
 
-    workers: dict[str, Any] = payload.get("workers", {})
-    if not workers:
+    if not isinstance(payload, dict):
+        return None
+    pi_local_providers = _parse_pi_local_providers(payload.get("pi_local_providers"))
+    workers_raw = payload.get("workers", {})
+    workers: dict[str, Any] = workers_raw if isinstance(workers_raw, dict) else {}
+    if not workers and not pi_local_providers:
         return None
 
     result: dict[str, list[_RunnerModel]] = {}
+    verified: dict[str, bool] = {}
     for worker_name, row in workers.items():
         if not isinstance(row, dict):
             continue
         models_raw = row.get("models", [])
         if not isinstance(models_raw, list):
+            # Malformed non-list ``models`` must fail open as unverified rather
+            # than look like an authoritative verified-empty allowlist.
+            verified[worker_name] = False
             continue
+        # Missing or non-boolean ``verified`` metadata is treated as unverified
+        # (``False``) so an older/incomplete payload never becomes an
+        # authoritative deny allowlist.
+        verified[worker_name] = row.get("verified") is True
         cost_order = {
             ModelCostTier.ECONOMY.value: 0,
             ModelCostTier.STANDARD.value: 1,
@@ -454,7 +540,13 @@ async def _load_runner_catalog(
         models = [model for _, model in ordered_models]
         if models:
             result[worker_name] = models
-    return result or None
+    if not result and not any(verified.values()) and not pi_local_providers:
+        return None
+    return _RunnerCatalogSnapshot(
+        models=result,
+        verified=verified,
+        pi_local_providers=pi_local_providers,
+    )
 
 
 async def fetch_runner_models(
@@ -466,6 +558,82 @@ async def fetch_runner_models(
     if catalog is None:
         return None
     return {worker: [model.id for model in models] for worker, models in catalog.items()}
+
+
+async def fetch_runner_models_with_ordering(
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+) -> tuple[dict[str, list[str]], dict[str, bool]] | None:
+    """Return runner candidates and whether each complete row has cost tiers."""
+    catalog = await _fetch_runner_catalog(session_id, runner_client)
+    if catalog is None:
+        return None
+    return (
+        {worker: [model.id for model in models] for worker, models in catalog.items()},
+        {worker: all(model.cost_tier for model in models) for worker, models in catalog.items()},
+    )
+
+
+async def fetch_runner_models_verified(
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+) -> dict[str, bool] | None:
+    """Return per-worker verification provenance from the runner catalog."""
+    snapshot = await _fetch_runner_catalog_snapshot(session_id, runner_client)
+    if snapshot is None or not snapshot.verified:
+        return None
+    return dict(snapshot.verified)
+
+
+async def fetch_runner_pi_local_providers(
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+) -> dict[str, list[str]] | None:
+    """Return runner-local Pi provider declarations from the runner catalog."""
+    snapshot = await _fetch_runner_catalog_snapshot(session_id, runner_client)
+    if snapshot is None or not snapshot.pi_local_providers:
+        return None
+    return {provider: list(models) for provider, models in snapshot.pi_local_providers.items()}
+
+
+_DEFAULT_FETCH_RUNNER_MODELS_WITH_ORDERING = fetch_runner_models_with_ordering
+
+
+async def fetch_runner_catalog_for_routing(
+    session_id: str,
+    runner_client: httpx.AsyncClient,
+) -> (
+    tuple[
+        dict[str, list[str]],
+        dict[str, bool],
+        dict[str, bool] | None,
+        dict[str, list[str]] | None,
+    ]
+    | None
+):
+    """Fetch catalog, ordering, verified flags, and Pi local providers in one hop.
+
+    Derives all four views from a single :func:`_fetch_runner_catalog_snapshot`
+    call so a failed runner fetch is never retried multiple times per hook
+    request.
+    """
+    snapshot = await _fetch_runner_catalog_snapshot(session_id, runner_client)
+    if snapshot is None:
+        return None
+    catalog = {
+        worker: [model.id for model in models] for worker, models in snapshot.models.items()
+    }
+    ordering = {
+        worker: all(model.cost_tier for model in models)
+        for worker, models in snapshot.models.items()
+    }
+    verified = dict(snapshot.verified) if snapshot.verified else None
+    pi_local_providers = (
+        {provider: list(models) for provider, models in snapshot.pi_local_providers.items()}
+        if snapshot.pi_local_providers
+        else None
+    )
+    return (catalog, ordering, verified, pi_local_providers)
 
 
 def _flatten_models(available_models: dict[str, list[str]]) -> list[str]:
@@ -527,18 +695,92 @@ Return **strict JSON only**:
 """
 
 
-def _build_rubric(available_models: dict[str, list[str]]) -> str:
-    """Format the judge prompt with the harness → models structure."""
-    sections: list[str] = []
+def _build_rubric(
+    available_models: dict[str, list[str]],
+    cost_ordered: Mapping[str, bool] | None = None,
+) -> str:
+    """Format the judge prompt with per-harness ordering information."""
+    cost_ordered = cost_ordered or {}
+    unknown = any(not cost_ordered.get(h, True) for h in available_models)
+    ordered = any(cost_ordered.get(h, True) for h in available_models)
+    sections = []
     for harness, models in available_models.items():
         model_lines = "\n".join(f"    - {m}" for m in models)
-        sections.append(f"  harness: {harness}\n{model_lines}")
-    return _JUDGE_SYSTEM_TEMPLATE.format(
+        label = ""
+        if unknown:
+            label = (
+                " (cost ordering: ordered)"
+                if cost_ordered.get(harness, True)
+                else " (cost ordering: unknown)"
+            )
+        sections.append(f"  harness: {harness}{label}\n{model_lines}")
+    template = _JUDGE_SYSTEM_TEMPLATE
+    if unknown:
+        unknown_instructions = (
+            "For a harness whose cost ordering is unknown, choose the offered model best "
+            "suited to the task. For clearly SIMPLE tasks prefer a smaller or older-generation "
+            "model. Classify each task as SIMPLE, MODERATE, or COMPLEX. "
+            'Use the rationale: "This is a [SIMPLE/MODERATE/COMPLEX] task ([brief reason]); '
+            'selected model [model-id]."\n\n'
+        )
+        start = template.index("Each harness list is ordered")
+        end = template.index("Return **strict JSON only**:", start)
+        if ordered:
+            template = (
+                template[:start]
+                + unknown_instructions
+                + "For ordered harnesses only:\n"
+                + template[start:]
+            )
+        else:
+            template = template[:start] + unknown_instructions + template[end:]
+    return template.format(
         harness_menu="\n".join(sections),
         fast_intent=ModelIntent.FAST.value,
         balanced_intent=ModelIntent.BALANCED.value,
         powerful_intent=ModelIntent.POWERFUL.value,
     )
+
+
+_STATED_TIER = re.compile(r"This is an? (SIMPLE|MODERATE|COMPLEX) task\b")
+
+
+def _reconcile_with_stated_tier(
+    model: str, rationale: str, models: list[str], *, cost_ordered: bool = True
+) -> str:
+    """Apply the list position the judge's own classification names.
+
+    When cost ordering is known, the class determines the list position.
+    Otherwise, preserve the offered model named by the judge.
+
+    :param model: The verdict's model, already known to be in *models*.
+    :param rationale: The verdict's rationale, e.g. ``"This is a COMPLEX task (...)"``.
+    :param models: The chosen harness's candidate models.
+    :returns: *model*, or the model at the position its stated class names.
+    """
+    match = _STATED_TIER.match(rationale.lstrip())
+    if match is None or model not in models or not cost_ordered:
+        return model
+    tier = match.group(1)
+    position = models.index(model)
+    last = len(models) - 1
+    if tier == "SIMPLE":
+        expected = 0
+    elif tier == "COMPLEX":
+        expected = last
+    elif 0 < position < last or last < 2:
+        # Any interior model is "middle"; with fewer than three there is none.
+        return model
+    else:
+        expected = last // 2
+    if expected != position:
+        _logger.info(
+            "routing judge: %s verdict named %r; applying %r",
+            tier,
+            model,
+            models[expected],
+        )
+    return models[expected]
 
 
 _VERDICT_SCHEMA: dict[str, object] = {
@@ -573,11 +815,13 @@ class LLMRoutingClient:
         self,
         message: str,
         available_models: dict[str, list[str]],
+        *,
+        cost_ordered: Mapping[str, bool] | None = None,
     ) -> RoutingResult | None:
         import asyncio
 
         flat = _flatten_models(available_models)
-        rubric = _build_rubric(available_models)
+        rubric = _build_rubric(available_models, cost_ordered)
         _logger.info(
             "LLMRoutingClient: available_models=%s prompt_chars=%d",
             dict(available_models),
@@ -630,7 +874,8 @@ class LLMRoutingClient:
             return None
 
         # Clamp hallucinated models to the cheapest available.
-        if model not in flat:
+        model_is_candidate = model in flat
+        if not model_is_candidate:
             if flat:
                 _logger.info(
                     "LLMRoutingClient: clamping unknown model %r to %s",
@@ -663,6 +908,13 @@ class LLMRoutingClient:
                 None,
             )
 
+        if model_is_candidate and chosen_harness is not None:
+            model = _reconcile_with_stated_tier(
+                model,
+                str(rationale),
+                available_models[chosen_harness],
+                cost_ordered=(cost_ordered or {}).get(chosen_harness, True),
+            )
         return RoutingResult(model=model, rationale=str(rationale), harness=chosen_harness)
 
 
@@ -761,22 +1013,82 @@ def _router_error_detail(body: str) -> str:
     return text[:300]
 
 
-def router_permanently_disabled(status_code: int, body: str) -> bool:
-    """Whether the router's answer reports a condition no retry can clear.
+# How the gateway relays its own extraction call's failure; only a relayed 404
+# is configuration rather than an outage, so only that status latches.
+_SELF_CALL_404 = "self-call returned status 404:"
 
-    A workspace without the routing API answers ``routes:select`` with a 404
-    saying it is not enabled for the account. That is configuration, not an
-    outage: every later call would 404 identically, so the client latches it
-    and the deployment's other backend answers instead.
+
+def _gateway_message(body: str) -> str:
+    """The gateway's own human message for *body*, unwrapping the same
+    ``message`` / nested ``error.message`` / doubly-encoded layers as
+    :func:`_router_error_detail`.
+
+    A non-JSON body is its own message; any other JSON shape (a list, or a
+    dict carrying no string message) has none, so a body merely quoting a
+    status in some other field does not read as the gateway's own report.
+    """
+    text = (body or "").strip()
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return text
+    for _ in range(4):  # unwrap the gateway's nested message/error layers
+        if not isinstance(parsed, dict):
+            return ""
+        message = parsed.get("message")
+        if message is None:
+            error = parsed.get("error")
+            message = error.get("message") if isinstance(error, dict) else None
+        if not isinstance(message, str):
+            return ""
+        try:
+            parsed = json.loads(message)
+        except (ValueError, TypeError):
+            return message
+    return ""
+
+
+def router_selection_model_unserved(status_code: int, body: str) -> bool:
+    """Whether the router's own extraction (self-)call 404d on configuration.
+
+    Happens when ``routing.selection_model`` names a model the workspace does
+    not serve — or is unset and the router's frozen default does. Every later
+    call fails identically until the deployment config changes, so the client
+    latches. Only a relayed 404 in the gateway's own message qualifies: other
+    relayed statuses may be transient, and the phrase quoted elsewhere in a
+    body is not the gateway reporting it.
 
     :param status_code: The response status.
     :param body: The raw response text.
-    :returns: ``True`` when the service is disabled for this account.
+    :returns: ``True`` when the selector's model cannot be served.
+    """
+    if status_code != 404:
+        return False
+    return _SELF_CALL_404 in _gateway_message(body).lower()
+
+
+def router_permanently_disabled(status_code: int, body: str) -> bool:
+    """Whether the router's answer reports a condition no retry can clear.
+
+    Two shapes qualify. A workspace without the routing API answers
+    ``routes:select`` with a 404 saying it is not enabled for the account. And
+    a router whose own extraction call cannot run — its selection model is not
+    served here — relays that inner 404 in a 404 body
+    (:func:`router_selection_model_unserved`). Both are configuration, not an
+    outage: every later call would 404 identically, so the client latches it
+    and the deployment's other backend answers instead. Any other 404 stays
+    retriable.
+
+    :param status_code: The response status.
+    :param body: The raw response text.
+    :returns: ``True`` when no retry can get this router to answer.
     """
     if status_code != 404:
         return False
     text = (body or "").lower()
-    return "routes:select" in text and "not enabled" in text
+    if "routes:select" in text and "not enabled" in text:
+        return True
+    return router_selection_model_unserved(status_code, body)
 
 
 # ── Route-options seam ──────────────────────────────────────────────────────
@@ -961,7 +1273,8 @@ class RoutingSettings:
     :param router_name: Router strategy to invoke, e.g. ``"task_v1"``.
     :param selection_model: Model the router should use for its own
         extraction call, sent as ``route_selector.config.model``. ``None``
-        leaves the router's frozen default in place.
+        leaves the router's frozen default in place — which a workspace may
+        not serve, making every ``routes:select`` 404 until one is pinned.
     :param model_prefixes: Prefixes this deployment's catalog attaches to
         model ids that the router keys bare; see :data:`MODEL_ID_PREFIXES`.
     :param menus: Scenario key (``cc`` / ``codex`` / ``both``) → the full arm
@@ -1433,6 +1746,8 @@ class TaskV1RouteOptionSource:
         pick: RoutePick,
         harnesses: Sequence[str],
         catalog: dict[str, list[str]],
+        *,
+        gateway_backed: bool = True,
     ) -> ResolvedRoute | None:
         """Translate *pick* into a servable (harness, model) pair.
 
@@ -1450,6 +1765,11 @@ class TaskV1RouteOptionSource:
         harness = harness_for_model(
             raw, catalog, harnesses=harnesses, prefixes=self._model_prefixes
         )
+        if not gateway_backed:
+            local = self._local_id(raw, harness, catalog) if harness is not None else None
+            if local is None:
+                return None
+            return ResolvedRoute(model=local, harness=harness, raw_model=raw)
         if harness is None:
             # No offered harness runs the pick itself: keep the harness it would
             # have landed on (a child must not leave its family) and swap the
@@ -1468,7 +1788,11 @@ class TaskV1RouteOptionSource:
         if local is None:
             return None
         return ResolvedRoute(
-            model=apply_servable_alias(local, self._model_prefixes, aliases=self._aliases),
+            model=(
+                apply_servable_alias(local, self._model_prefixes, aliases=self._aliases)
+                if gateway_backed
+                else local
+            ),
             harness=harness,
             raw_model=raw,
         )
@@ -1822,9 +2146,30 @@ class ExternalRoutingClient:
         return _config_bearer(self._ambient_config, "the ambient Databricks environment")
 
     async def route(
+        self, message: str, available_models: dict[str, list[str]]
+    ) -> RoutingResult | None:
+        return await self.route_for_gateway(message, available_models, gateway_backed=True)
+
+    async def route_for_gateway(
+        self, message: str, available_models: dict[str, list[str]], *, gateway_backed: bool
+    ) -> RoutingResult | None:
+        import asyncio
+
+        try:
+            return await asyncio.wait_for(
+                self._route(message, available_models, gateway_backed=gateway_backed),
+                timeout=self._request_timeout,
+            )
+        except TimeoutError:
+            self.last_error = "router request timed out"
+            return None
+
+    async def _route(
         self,
         message: str,
         available_models: dict[str, list[str]],
+        *,
+        gateway_backed: bool,
     ) -> RoutingResult | None:
         import httpx
         from google.protobuf import json_format
@@ -1905,10 +2250,25 @@ class ExternalRoutingClient:
                 f"router returned HTTP {resp.status_code}: {_router_error_detail(resp.text)}"
             )
             if router_permanently_disabled(resp.status_code, resp.text):
+                if router_selection_model_unserved(resp.status_code, resp.text):
+                    # Name the config knob: the raw relay body says nothing
+                    # about WHICH model 404d or how to fix it.
+                    selector = (
+                        f"selection model {self._selection_model!r}"
+                        if self._selection_model
+                        else "the router's default selection model"
+                    )
+                    self.last_error = (
+                        f"{selector} is not served on this workspace "
+                        f"(set routing.selection_model to a served model and "
+                        f"restart the server): {self.last_error}"
+                    )
                 _logger.warning(
-                    "ExternalRoutingClient: %s is not enabled for this account; "
-                    "no further routes:select calls will be made in this process",
+                    "ExternalRoutingClient: %s reported a permanent configuration "
+                    "failure (%s); no further routes:select calls will be made in "
+                    "this process",
                     self._url,
+                    self.last_error,
                 )
                 self.permanently_unavailable = True
                 self._permanent_error = self.last_error
@@ -1933,6 +2293,7 @@ class ExternalRoutingClient:
             RoutePick(model=selected.model, harness=selected.harness or None),
             harnesses,
             available_models,
+            gateway_backed=gateway_backed,
         )
         if resolved is None:
             _logger.warning(
@@ -2034,6 +2395,7 @@ async def route_session_harness(
     catalog: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
 ) -> tuple[str | None, str | None, dict[str, Any] | None, str | None]:
     """Pick the best harness + model for a new session via the routing client.
 
@@ -2156,9 +2518,27 @@ async def route_session_harness(
     if not harness_models:
         return None, None, None, "No routable harnesses are available on this runner."
 
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import (
+            filter_eligible_candidates,
+            no_eligible_worker_error,
+        )
+
+        harness_models, _reject_reasons = filter_eligible_candidates(harness_models, constraints)
+        if not harness_models:
+            return None, None, None, no_eligible_worker_error(_reject_reasons)
+
     try:
         call = await route_with_fallback(
-            backends, user_message, harness_models, gateway_backed=gateway_backed
+            backends,
+            user_message,
+            harness_models,
+            gateway_backed=gateway_backed,
+            cost_ordered={
+                h: all(row.cost_tier for row in rows if row.id in harness_models[h])
+                for h, rows in harness_catalog.items()
+                if h in harness_models
+            },
         )
     except Exception as exc:  # routing failures must not block session creation
         _logger.exception("smart_routing: route_session_harness failed")
@@ -2170,7 +2550,7 @@ async def route_session_harness(
     if result is None:
         # Surface the client's specific failure reason (e.g. HTTP 401 with the
         # gateway's message) when it exposes one; otherwise a generic note.
-        detail = routing_last_error(call.client)
+        detail = call.reason or routing_last_error(call.client)
         reason = (
             f"Routing unavailable: {detail}"
             if detail
@@ -2244,6 +2624,24 @@ async def route_session_harness(
         )
         chosen_harness = _redirected
 
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import validate_routing_decision
+
+        check = validate_routing_decision(
+            harness=chosen_harness,
+            model=chosen_model,
+            constraints=constraints,
+            offered_candidates=harness_models,
+        )
+        if not check.ok:
+            _logger.info(
+                "smart_routing: rejected recommendation harness=%s model=%s: %s",
+                chosen_harness,
+                chosen_model,
+                check.error_message(),
+            )
+            return None, None, None, check.error_message()
+
     # The UI shows what the router said, not only what we could run — but only
     # when they are genuinely different models, not the same one spelled bare.
     verdict: dict[str, Any] = {
@@ -2273,6 +2671,7 @@ async def route_turn(
     catalog: Sequence[str] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
 ) -> tuple[str | None, dict[str, Any] | None]:
     """Pick the best model for a turn via the deployment's routing backends.
 
@@ -2323,20 +2722,25 @@ async def route_turn(
     # workers' models are not this session's. Key the map by harness id, not the
     # "self" label, so the seam infers the right single-harness scenario.
     available: dict[str, list[str]] | None = None
+    cost_ordered: dict[str, bool] = {}
     if catalog:
         in_vocabulary = models_in_family(harness, catalog)
         if in_vocabulary:
             available = {harness or "self": in_vocabulary}
     if available is None and session_id and runner_client is not None:
         _catalog_fetched = True
-        runner_catalog = await fetch_runner_models(session_id, runner_client)
+        runner_catalog = await _fetch_runner_catalog(session_id, runner_client)
         if runner_catalog and "self" in runner_catalog:
             # A native terminal's own catalog can list models from other
             # families (its gateway serves them all); offering those would
             # route the session onto a model its harness cannot run.
-            in_family = models_in_family(harness, runner_catalog["self"])
+            entries = runner_catalog["self"]
+            in_family = models_in_family(harness, [entry.id for entry in entries])
             if in_family:
                 available = {harness or "self": in_family}
+                cost_ordered[harness or "self"] = all(
+                    entry.cost_tier for entry in entries if entry.id in in_family
+                )
     if not available:
         # The static table contains Unity Catalog model-service ids, so off the
         # gateway it names models this pane cannot be switched to. Decline the
@@ -2375,10 +2779,25 @@ async def route_turn(
             )
             return None, None
 
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import (
+            HardRoutingConstraintError,
+            filter_eligible_candidates,
+            no_eligible_worker_error,
+        )
+
+        available, _reject_reasons = filter_eligible_candidates(available, constraints)
+        if not available:
+            raise HardRoutingConstraintError(no_eligible_worker_error(_reject_reasons))
+
     _prep_s = time.monotonic() - _prep_started
     _route_started = time.monotonic()
     call = await route_with_fallback(
-        backends, user_message, available, gateway_backed=gateway_backed
+        backends,
+        user_message,
+        available,
+        gateway_backed=gateway_backed,
+        cost_ordered=cost_ordered,
     )
     _logger.info(
         "smart_routing: session=%s prep=%.3fs router=%.3fs catalog_fetch=%s candidates=%d",
@@ -2407,7 +2826,7 @@ async def route_turn(
         None,
     )
     if catalog_model is not None:
-        model = apply_servable_alias(catalog_model, prefixes)
+        model = apply_servable_alias(catalog_model, prefixes) if gateway_backed else catalog_model
     if harness_bars_model(harness, model, prefixes=prefixes):
         substitute = substitute_model(
             raw_model or model,
@@ -2425,6 +2844,28 @@ async def route_turn(
             return None, None
         raw_model = raw_model or model
         model = substitute
+
+    if constraints is not None and not constraints.is_empty:
+        from omnigent.server.routing_constraints import (
+            HardRoutingConstraintError,
+            validate_routing_decision,
+        )
+
+        check = validate_routing_decision(
+            harness=harness,
+            model=model,
+            constraints=constraints,
+            offered_candidates=available,
+        )
+        if not check.ok:
+            _logger.info(
+                "smart_routing: route_turn rejected pick session=%s harness=%s model=%s: %s",
+                session_id,
+                harness,
+                model,
+                check.error_message(),
+            )
+            raise HardRoutingConstraintError(check.error_message())
 
     _logger.info("smart_routing: session=%s model=%s", session_id, model)
     # The rationale paraphrases the user's prompt, so it stays off INFO.
@@ -2465,8 +2906,12 @@ async def route_turn_or_decline(
         :func:`route_turn` answered at all, including its own "no verdict"
         answers, which are ordinary declines rather than failures.
     """
+    from omnigent.server.routing_constraints import HardRoutingConstraintError
+
     try:
         model, verdict = await route_turn(harness, user_message, **kwargs)
+    except HardRoutingConstraintError as exc:
+        return None, None, str(exc)
     except Exception as exc:  # a routing outage must never drop a turn
         _logger.exception("smart_routing: route_turn failed; the turn runs unrouted")
         return None, None, f"Routing call failed: {failure_detail(exc)}"

@@ -34,6 +34,11 @@ def isolated_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Non
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.launch.gemini_auth_has_credential", lambda: False
     )
+    monkeypatch.setattr(
+        "omnigent.harnesses.antigravity_native.launch.agy_probe_blocked_reason", lambda: None
+    )
+    # The setup hint checks the keyring for an installed agy; keep it unlocked here.
+    monkeypatch.setattr("omnigent.onboarding.gemini_auth._secret_service_locked", lambda: False)
 
 
 def save_provider(tmp_path: Path, *, ref: str = "keychain:gateway") -> None:

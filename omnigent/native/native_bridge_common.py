@@ -28,7 +28,7 @@ import importlib
 import logging
 import os
 import shutil
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -101,6 +101,48 @@ def write_owner_pid_marker(bridge_dir: Path) -> None:
     """
     with contextlib.suppress(OSError):
         (bridge_dir / OWNER_PID_FILENAME).write_text(str(os.getpid()), encoding="utf-8")
+
+
+def prune_ephemeral_bridge_entries(
+    bridge_dir: Path,
+    *,
+    keep_names: Collection[str],
+) -> None:
+    """
+    Remove disposable bridge files while keeping persistent resume state.
+
+    Used by reversible session teardowns (archive, shared-runner stop) for
+    harnesses that co-locate conversation stores inside their bridge directory
+    (e.g. ``agy-home``, ``codex-home``, ``sessions``). Removes tokens, relay
+    configs, and runtime markers immediately while leaving the retained state
+    and ``owner.pid`` intact so a subsequent resume can continue the native
+    conversation and the 7-day orphan reaper can still reclaim abandoned dirs.
+
+    :param bridge_dir: Per-session bridge directory to scrub.
+    :param keep_names: Immediate child names inside *bridge_dir* to preserve.
+    """
+    if not bridge_dir.exists():
+        return
+    keep = frozenset(keep_names)
+    with bridge_dir_preparation_lock(bridge_dir):
+        if not bridge_dir.exists():
+            return
+        for entry in list(bridge_dir.iterdir()):
+            if entry.name in keep:
+                continue
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry, ignore_errors=False)
+                else:
+                    entry.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                _logger.debug(
+                    "Failed to remove ephemeral bridge entry %s: %s",
+                    entry,
+                    exc,
+                )
 
 
 def prune_orphaned_dirs(

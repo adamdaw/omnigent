@@ -19,7 +19,7 @@
 - Identity: `cascadeId == conversationId == brain-dir UUID` (no separate id lookup).
 - Interaction envelope: `HandleCascadeUserInteraction {cascadeId, interaction:{trajectoryId, stepIndex, <variant>}}` — `trajectoryId`+`stepIndex` MUST be inside `interaction`. Question variant `askQuestion.responses:[{question, selectedOptionIds:[id]}]`; approval variant `permission:{allow:bool}`.
 - Timeout gotcha: `WAITING` interactions expire (→ `ERROR`, agy auto-retries at a higher `stepIndex`). Always re-read the freshest `WAITING` step at delivery; `500 "input not registered"` ⇒ missing `trajectoryId` **or** a stale step — check `status` first.
-- Frequent commits; TDD (red→green) per task; commit messages end with the `Co-Authored-By: Claude Opus 4.8 (1M context) <noreply@anthropic.com>` trailer.
+- Frequent commits; TDD (red→green) per task; add no agent-attribution trailer to commits.
 
 ## File Structure
 

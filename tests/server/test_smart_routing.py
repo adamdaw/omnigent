@@ -339,6 +339,21 @@ def test_build_rubric_shows_harness_names() -> None:
     assert "databricks-gpt-5-4-nano" in rubric
 
 
+def test_ordered_and_mixed_rubrics_preserve_original_examples() -> None:
+    from omnigent.models.model_metadata import ModelIntent
+
+    ordered = _build_rubric({"codex": ["first", "last"]})
+    mixed = _build_rubric({"codex": ["first", "last"], "pi": ["model"]}, {"pi": False})
+    for rubric in (ordered, mixed):
+        assert f"SIMPLE   → {ModelIntent.FAST.value}: first available model" in rubric
+        assert f"MODERATE → {ModelIntent.BALANCED.value}: middle available model" in rubric
+        assert f"COMPLEX  → {ModelIntent.POWERFUL.value}: last available model" in rubric
+        assert "Examples: greetings, quick lookups, one-line fixes, trivial Q&A." in rubric
+        assert (
+            "Examples: multi-file refactors, architecture decisions, security analysis," in rubric
+        )
+
+
 # ── LLMRoutingClient ───────────────────────────────────────────────
 
 
@@ -378,14 +393,316 @@ async def test_llm_routing_client_resolves_harness_to_the_model_owner(
 
 
 @pytest.mark.asyncio
-async def test_llm_routing_client_clamps_hallucinated_model() -> None:
-    verdict = {"harness": "claude-sdk", "model": "hallucinated-model", "rationale": "hard"}
+@pytest.mark.parametrize("rationale", ["hard", "This is a COMPLEX task (refactor)."])
+async def test_llm_routing_client_clamps_hallucinated_model(rationale: str) -> None:
+    verdict = {"harness": "claude-sdk", "model": "hallucinated-model", "rationale": rationale}
     client = LLMRoutingClient(_FakeLLMClient(verdict))
     models = _models_for("claude-sdk")
     assert models is not None
     result = await client.route("hard task", {"claude-sdk": models})
     assert result is not None
     assert result.model == models[0]  # clamped to cheapest
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "named,expected", [("gpt-6.1-terra", "gpt-6.1-terra"), ("missing", "gpt-6.1-terra")]
+)
+async def test_judge_preserves_unordered_catalog_verdict(named: str, expected: str) -> None:
+    models = [
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+    ]
+    verdict = {
+        "harness": "codex-native",
+        "model": named,
+        "rationale": "This is a COMPLEX task (concurrency).",
+    }
+    result = await LLMRoutingClient(_FakeLLMClient(verdict)).route(
+        "design a lock-free concurrent hash map and prove it linearizable",
+        {"codex-native": models},
+        cost_ordered={"codex-native": False},
+    )
+    assert result is not None
+    assert result.model == expected
+    rubric = _build_rubric({"codex-native": models}, {"codex-native": False})
+    assert "cost ordering: unknown" in rubric
+    assert "first model" not in rubric and "cheapest" not in rubric
+    assert "older-generation" in rubric
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", ["SIMPLE", "MODERATE", "COMPLEX"])
+async def test_unordered_judge_keeps_each_offered_tier(tier: str) -> None:
+    named = "gpt-6.1-sol" if tier == "SIMPLE" else "gpt-6.1-terra"
+    verdict = {
+        "harness": "codex-native",
+        "model": named,
+        "rationale": f"This is a {tier} task (work).",
+    }
+    result = await LLMRoutingClient(_FakeLLMClient(verdict)).route(
+        "work",
+        {"codex-native": ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-5.6-luna"]},
+        cost_ordered={"codex-native": False},
+    )
+    assert result is not None and result.model == named
+
+
+@pytest.mark.asyncio
+async def test_turn_plain_catalog_retains_positional_routing() -> None:
+    models = ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-5.6-luna"]
+    judge = LLMRoutingClient(
+        _FakeLLMClient(
+            {
+                "harness": "codex-native",
+                "model": models[0],
+                "rationale": "This is a COMPLEX task (work).",
+            }
+        )
+    )
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)):
+        model, _ = await route_turn("codex-native", "work", catalog=models)
+    assert model == models[-1]
+
+
+@pytest.mark.asyncio
+async def test_advice_explicit_models_retains_positional_routing() -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions.helpers import _handle_advise_models_mcp
+
+    models = ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-5.6-luna"]
+    judge = LLMRoutingClient(
+        _FakeLLMClient(
+            {
+                "harness": "worker",
+                "model": models[0],
+                "rationale": "This is a COMPLEX task (work).",
+            }
+        )
+    )
+    tasks = {"tasks": [{"task": "work", "agents": [{"agent": "worker", "models": models}]}]}
+    with patch(
+        "omnigent.server.routes._sessions.helpers.get_caps",
+        return_value=FakeCaps(routing_client=judge),
+    ):
+        response = await _handle_advise_models_mcp(1, SimpleNamespace(agent_id=None), tasks, None)
+    text = json.loads(response.body)["result"]["content"][0]["text"]
+    assert json.loads(text)["recommendations"][0]["model"] == models[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tiers", "expected"), [([None, "premium"], False), (["economy", "premium"], True)]
+)
+async def test_catalog_ordering_requires_all_cost_tiers(
+    tiers: list[str | None], expected: bool
+) -> None:
+    from omnigent.server.smart_routing import fetch_runner_models_with_ordering
+
+    response = MagicMock()
+    response.json.return_value = {
+        "workers": {
+            "self": {
+                "models": [
+                    {"id": "gpt-6.1-terra", "cost_tier": tiers[0]},
+                    {"id": "gpt-5.6-luna", "cost_tier": tiers[1]},
+                ]
+            }
+        }
+    }
+    runner = MagicMock()
+    runner.get = AsyncMock(return_value=response)
+    result = await fetch_runner_models_with_ordering(f"ordering-{expected}", runner)
+    assert result is not None
+    assert result[1]["self"] is expected
+
+
+@pytest.mark.asyncio
+async def test_subagent_tiered_catalog_keeps_positional_routing() -> None:
+    from omnigent.runner.subagent_routing import SubagentRouteRequest, resolve_subagent_route
+
+    models = ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-5.6-luna"]
+    judge = LLMRoutingClient(
+        _FakeLLMClient(
+            {
+                "harness": "codex-native",
+                "model": models[0],
+                "rationale": "This is a COMPLEX task (work).",
+            }
+        )
+    )
+    decision = await resolve_subagent_route(
+        "session",
+        SubagentRouteRequest(harness="codex-native", task_name="work"),
+        caps=FakeCaps(routing_client=judge),
+        catalog={"self": models},
+        catalog_ordering={"self": True},
+        gateway_backed=False,
+    )
+    assert decision.model == models[-1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["turn", "session"])
+@pytest.mark.parametrize("partial", [False, True])
+async def test_filtered_runner_catalog_tier_order(path: str, partial: bool) -> None:
+    models = ["gpt-6.1-terra", "gpt-6.1-sol"]
+    rows = [
+        {"id": models[0], "cost_tier": "economy"},
+        {"id": models[1], "cost_tier": None if partial else "premium"},
+        {"id": "claude-sonnet-4-6"},
+    ]
+    response = MagicMock()
+    worker = "self" if path == "turn" else "codex"
+    response.json.return_value = {"workers": {worker: {"models": rows}}}
+    runner = MagicMock()
+    runner.get = AsyncMock(return_value=response)
+    harness = "codex-native" if path == "turn" else "codex"
+    judge = LLMRoutingClient(
+        _FakeLLMClient(
+            {
+                "harness": harness,
+                "model": models[0],
+                "rationale": "This is a COMPLEX task (work).",
+            }
+        )
+    )
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)):
+        if path == "turn":
+            model, _ = await route_turn(
+                harness, "work", session_id=f"filter-{path}-{partial}", runner_client=runner
+            )
+        else:
+            _, model, _, error = await route_session_harness(
+                "work",
+                session_id=f"filter-{path}-{partial}",
+                runner_client=runner,
+                harness_candidates=[harness],
+            )
+            assert error is None
+    assert model == (models[0] if partial else models[1])
+
+
+@pytest.mark.asyncio
+async def test_advice_unordered_runner_catalog_keeps_judge_pick() -> None:
+    from types import SimpleNamespace
+
+    from omnigent.server.routes._sessions.helpers import _handle_advise_models_mcp
+
+    models = ["gpt-6.1-terra", "gpt-5.6-luna"]
+    response = MagicMock()
+    response.json.return_value = {"workers": {"codex": {"models": [{"id": m} for m in models]}}}
+    runner = MagicMock()
+    runner.get = AsyncMock(return_value=response)
+    judge = LLMRoutingClient(
+        _FakeLLMClient(
+            {
+                "harness": "codex",
+                "model": models[0],
+                "rationale": "This is a COMPLEX task (work).",
+            }
+        )
+    )
+    tasks = {"tasks": [{"task": "work", "agents": [{"agent": "codex"}]}]}
+    with (
+        patch(
+            "omnigent.server.routes._sessions.helpers.get_caps",
+            return_value=FakeCaps(routing_client=judge),
+        ),
+        patch(
+            "omnigent.server.routes._sessions.helpers._get_runner_client",
+            AsyncMock(return_value=runner),
+        ),
+    ):
+        result = await _handle_advise_models_mcp(
+            1,
+            SimpleNamespace(agent_id=None),
+            tasks,
+            None,
+            session_id="advice-unordered",
+            runner_router=object(),
+        )
+    text = json.loads(result.body)["result"]["content"][0]["text"]
+    assert json.loads(text)["recommendations"][0]["model"] == models[0]
+
+
+# A judge whose classification and model field disagree is applied by its
+# classification: the rubric defines each class by list position.
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("verdict_model", "rationale", "expect_model"),
+    [
+        ("sonnet", "This is a COMPLEX task (setup); selected most capable model opus.", "opus"),
+        ("sonnet", "This is a SIMPLE task (greeting); selected cheapest model haiku.", "haiku"),
+        ("haiku", "This is a MODERATE task (one file); selected mid-range model.", "sonnet"),
+        ("sonnet", "This is a MODERATE task (one file); selected mid-range model.", "sonnet"),
+        ("opus", "This is a COMPLEX task (refactor); selected most capable model opus.", "opus"),
+        ("sonnet", "no classification given", "sonnet"),
+        ("sonnet", "  This is a SIMPLE task (greeting).", "haiku"),
+        ("sonnet", 'The user wrote "This is a COMPLEX task"; it is moderate.', "sonnet"),
+        ("sonnet", "Not true: This is a SIMPLE task.", "sonnet"),
+    ],
+)
+async def test_llm_routing_client_applies_the_stated_tier(
+    verdict_model: str, rationale: str, expect_model: str
+) -> None:
+    verdict = {"harness": "claude-native", "model": verdict_model, "rationale": rationale}
+    client = LLMRoutingClient(_FakeLLMClient(verdict))
+    result = await client.route("task", {"claude-native": ["haiku", "sonnet", "opus"]})
+    assert result is not None
+    assert result.model == expect_model
+    assert result.rationale == rationale
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("models", "verdict_model", "expect_model"),
+    [
+        (["only"], "only", "only"),
+        (["cheap", "capable"], "cheap", "cheap"),
+        (["cheap", "capable"], "capable", "capable"),
+        (["cheap", "middle-a", "middle-b", "capable"], "middle-b", "middle-b"),
+        (["cheap", "middle-a", "middle-b", "capable"], "capable", "middle-a"),
+    ],
+)
+async def test_llm_routing_client_moderate_preserves_an_available_middle_model(
+    models: list[str], verdict_model: str, expect_model: str
+) -> None:
+    verdict = {
+        "harness": "claude-native",
+        "model": verdict_model,
+        "rationale": "This is a MODERATE task (one file).",
+    }
+    result = await LLMRoutingClient(_FakeLLMClient(verdict)).route(
+        "task", {"claude-native": models}
+    )
+    assert result is not None
+    assert result.model == expect_model
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict_harness", ["claude-native", "codex", "unknown"])
+async def test_llm_routing_client_reconciles_within_resolved_harness(
+    verdict_harness: str,
+) -> None:
+    verdict = {
+        "harness": verdict_harness,
+        "model": "sonnet",
+        "rationale": "This is a COMPLEX task (refactor); selected most capable model opus.",
+    }
+    result = await LLMRoutingClient(_FakeLLMClient(verdict)).route(
+        "task",
+        {"codex": ["nano", "gpt"], "claude-native": ["haiku", "sonnet", "opus"]},
+    )
+    assert result is not None
+    assert (result.harness, result.model) == ("claude-native", "opus")
 
 
 @pytest.mark.asyncio
@@ -614,6 +931,41 @@ async def test_route_turn_uses_runner_catalog_when_available() -> None:
     mock_client.get.assert_called_once()
     call_url = mock_client.get.call_args[0][0]
     assert "conv_123" in call_url and "models" in call_url
+
+
+@pytest.mark.asyncio
+async def test_route_turn_preserves_judge_model_from_unordered_catalog() -> None:
+    models = [
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+        "gpt-5.6-luna",
+    ]
+    response = MagicMock()
+    response.json.return_value = {"workers": {"self": {"models": [{"id": m} for m in models]}}}
+    runner = MagicMock()
+    runner.get = AsyncMock(return_value=response)
+    judge = LLMRoutingClient(
+        _FakeLLMClient(
+            {
+                "harness": "codex-native",
+                "model": models[0],
+                "rationale": "This is a COMPLEX task (concurrency).",
+            }
+        )
+    )
+    with patch("omnigent.runtime._globals._caps", new=FakeCaps(routing_client=judge)):
+        model, _ = await route_turn(
+            "codex-native",
+            "design a lock-free concurrent hash map and prove it linearizable",
+            session_id="conv_unordered_judge",
+            runner_client=runner,
+        )
+    assert model == models[0]
 
 
 @pytest.mark.asyncio
@@ -1458,6 +1810,140 @@ async def test_an_ordinary_404_is_not_latched() -> None:
     with _patch_httpx(httpx.MockTransport(handler)):
         assert await client.route("hi", {"h": ["m"]}) is None
     assert client.permanently_unavailable is False
+
+
+# The gateway relaying that the router's own extraction call 404d: its
+# selection model (unset here, so the frozen default) is not served.
+_SELF_CALL_404_BODY = {
+    "error_code": "ENDPOINT_NOT_FOUND",
+    "message": (
+        'responses self-call returned status 404: {"error_code":"ENDPOINT_NOT_FOUND",'
+        '"message":"The given endpoint does not exist, please retry after checking '
+        'the specified model and version deployment exists."}'
+    ),
+}
+
+
+def test_router_permanently_disabled_matches_the_self_call_config_404() -> None:
+    """A relayed self-call 404 is configuration; anything else is retriable."""
+    from omnigent.server.smart_routing import router_permanently_disabled
+
+    assert router_permanently_disabled(404, json.dumps(_SELF_CALL_404_BODY)) is True
+    # Only a 404 answer carries the config shape; the same body elsewhere isn't one.
+    assert router_permanently_disabled(200, json.dumps(_SELF_CALL_404_BODY)) is False
+    # The extraction model erroring out is an outage, not configuration.
+    flaky = {"message": "responses self-call returned status 500: upstream overloaded"}
+    assert router_permanently_disabled(404, json.dumps(flaky)) is False
+
+
+def test_a_relayed_transient_self_call_4xx_is_not_latched() -> None:
+    """Only a relayed 404 proves the selection model is unserved; a relayed
+    rate limit, timeout, or request-specific error may clear on its own."""
+    from omnigent.server.smart_routing import router_permanently_disabled
+
+    for inner in (
+        "responses self-call returned status 429: too many requests",
+        "responses self-call returned status 408: request timeout",
+        "responses self-call returned status 400: bad request",
+    ):
+        assert router_permanently_disabled(404, json.dumps({"message": inner})) is False
+
+
+def test_the_self_call_404_is_read_from_the_gateways_own_message() -> None:
+    """The relayed 404 is read from the gateway's own message, including a
+    nested ``error.message``; the phrase quoted in another field, a longer
+    status, or a non-dict body does not latch, and a plain-text relay is its
+    own message."""
+    from omnigent.server.smart_routing import router_permanently_disabled
+
+    quoted = {"message": "no route", "details": _SELF_CALL_404_BODY["message"]}
+    assert router_permanently_disabled(404, json.dumps(quoted)) is False
+    longer = {"message": "responses self-call returned status 4040: odd"}
+    assert router_permanently_disabled(404, json.dumps(longer)) is False
+    array_body = json.dumps([_SELF_CALL_404_BODY["message"]])
+    assert router_permanently_disabled(404, array_body) is False
+    nested = {"error": {"message": _SELF_CALL_404_BODY["message"]}}
+    assert router_permanently_disabled(404, json.dumps(nested)) is True
+    assert router_permanently_disabled(404, _SELF_CALL_404_BODY["message"]) is True
+
+
+@pytest.mark.asyncio
+async def test_a_relayed_self_call_429_is_retried_on_the_next_turn() -> None:
+    """A rate-limited extraction call must not disable routing for the process."""
+    import httpx
+
+    from omnigent.server.smart_routing import ExternalRoutingClient
+
+    served = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        nonlocal served
+        served += 1
+        return httpx.Response(
+            404, json={"message": "responses self-call returned status 429: rate limited"}
+        )
+
+    client = ExternalRoutingClient(base_url="https://host/v1", router_name="task_v1")
+    with _patch_httpx(httpx.MockTransport(handler)):
+        assert await client.route("hi", {"h": ["m"]}) is None
+        assert client.permanently_unavailable is False
+        assert await client.route("hi again", {"h": ["m"]}) is None
+    assert served == 2
+    assert client.permanently_unavailable is False
+
+
+@pytest.mark.asyncio
+async def test_an_unserved_selection_model_404_is_latched_and_asked_exactly_once() -> None:
+    """The self-call config 404 recurs identically, so it must latch like the
+    account-level one, with the config knob named in the reason."""
+    import httpx
+
+    from omnigent.server.smart_routing import ExternalRoutingClient
+
+    served = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        nonlocal served
+        served += 1
+        return httpx.Response(404, json=_SELF_CALL_404_BODY)
+
+    client = ExternalRoutingClient(base_url="https://host/v1", router_name="task_v1")
+    with _patch_httpx(httpx.MockTransport(handler)):
+        assert await client.route("hi", {"h": ["m"]}) is None
+        assert client.permanently_unavailable is True
+        assert await client.route("hi again", {"h": ["m"]}) is None
+    assert served == 1
+    # The reason survives the short circuit and says how to fix it.
+    assert client.last_error is not None
+    assert "routing.selection_model" in client.last_error
+    assert "default selection model" in client.last_error
+    assert "restart the server" in client.last_error
+    assert "404" in client.last_error
+
+
+@pytest.mark.asyncio
+async def test_a_latched_selection_model_error_names_the_pinned_model() -> None:
+    """With ``selection_model`` set, the latched reason blames that model."""
+    import httpx
+
+    from omnigent.server.smart_routing import ExternalRoutingClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(404, json=_SELF_CALL_404_BODY)
+
+    client = ExternalRoutingClient(
+        base_url="https://host/v1",
+        router_name="task_v1",
+        selection_model="system.ai.absent-model",
+    )
+    with _patch_httpx(httpx.MockTransport(handler)):
+        assert await client.route("hi", {"h": ["m"]}) is None
+    assert client.permanently_unavailable is True
+    assert client.last_error is not None
+    assert "system.ai.absent-model" in client.last_error
 
 
 def test_router_error_detail_unwraps_nested_message() -> None:
@@ -3525,3 +4011,158 @@ async def test_a_runner_rebind_invalidates_the_routing_catalog() -> None:
     await fetch_runner_models("conv_overlay", client)
 
     assert client.get.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_opted_in_external_receives_off_gateway_session_catalog() -> None:
+    external = FakeRoutingClient(
+        RoutingResult(model="claude-sonnet-4-6", rationale="external", harness="claude-native")
+    )
+    local = FakeRoutingClient(
+        RoutingResult(model="claude-opus-4-8", rationale="local", harness="claude-native")
+    )
+    caps = FakeCaps(
+        routing_client=external,
+        routing_backends=RoutingBackends(external=external, local=local, non_gateway=True),
+    )
+    catalog = {"claude-native": ["claude-sonnet-4-6", "claude-opus-4-8"]}
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        harness, model, verdict, error = await route_session_harness(
+            "hello",
+            harness_candidates=("claude-native",),
+            catalog=catalog,
+            gateway_backed=False,
+            allow_static_fallback=False,
+        )
+    assert (harness, model, error) == ("claude-native", "claude-sonnet-4-6", None)
+    assert verdict is not None and verdict["router_source"] == "external"
+    assert external.offered == [catalog]
+    assert not local.offered
+
+
+@pytest.mark.asyncio
+async def test_winnow_rejects_unoffered_pick_and_falls_back() -> None:
+    import httpx
+
+    from omnigent.server.routing_backend import route_with_fallback
+    from omnigent.server.smart_routing import ExternalRoutingClient
+
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update(json.loads(request.content))
+        return httpx.Response(
+            200, json={"route_selection": [{"route_option": {"model": "hallucinated"}}]}
+        )
+
+    external = ExternalRoutingClient(base_url="https://router.invalid", router_name="winnow")
+    local = FakeRoutingClient(RoutingResult(model="pollux/qwen", rationale="fallback"))
+    catalog = {
+        "pi": ["pollux/qwen"],
+        "claude-native": ["claude-sonnet-4-6"],
+        "codex-native": ["gpt-5-5"],
+    }
+    with _patch_httpx(httpx.MockTransport(handler)):
+        call = await route_with_fallback(
+            RoutingBackends(external=external, local=local, non_gateway=True),
+            "hello",
+            catalog,
+            gateway_backed=False,
+        )
+    assert call is not None and call.source == "oss-llm"
+    assert call.result is not None and call.result.model == "pollux/qwen"
+    assert {option["model"] for option in captured["route_options"]} == {
+        "pollux/qwen",
+        "claude-sonnet-4-6",
+        "gpt-5-5",
+    }
+    assert local.offered == [catalog]
+
+
+@pytest.mark.asyncio
+async def test_external_total_timeout_leaves_time_for_judge() -> None:
+    import asyncio
+
+    import httpx
+
+    from omnigent.server.routing_backend import route_with_fallback
+    from omnigent.server.smart_routing import ExternalRoutingClient
+
+    async def slow(_request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return httpx.Response(200, json={})
+
+    external = ExternalRoutingClient(
+        base_url="https://router.invalid", router_name="winnow", request_timeout=0.05
+    )
+    local = FakeRoutingClient(RoutingResult(model="pollux/qwen", rationale="judge"))
+    with _patch_httpx(httpx.MockTransport(slow)):
+        call = await asyncio.wait_for(
+            route_with_fallback(
+                RoutingBackends(external=external, local=local, non_gateway=True),
+                "hi",
+                {"pi": ["pollux/qwen"]},
+                gateway_backed=False,
+            ),
+            timeout=0.2,
+        )
+    assert call is not None and call.result is not None and call.result.rationale == "judge"
+
+
+@pytest.mark.asyncio
+async def test_opted_in_external_routes_off_gateway_turn_without_alias() -> None:
+    external = FakeRoutingClient(RoutingResult(model="glm-5-2", rationale="external"))
+    caps = FakeCaps(
+        routing_client=external,
+        routing_backends=RoutingBackends(external=external, non_gateway=True),
+    )
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        model, verdict = await route_turn(
+            "codex-native",
+            "hello",
+            catalog=["glm-5-2"],
+            gateway_backed=False,
+            allow_static_fallback=False,
+        )
+    assert model == "glm-5-2"
+    assert verdict is not None and verdict["router_source"] == "external"
+
+
+def test_off_gateway_external_selection_keeps_offered_spelling() -> None:
+    from omnigent.server.smart_routing import RoutePick
+
+    source = TaskV1RouteOptionSource(router_name="winnow")
+    selection = source.resolve_selection(
+        RoutePick(model="glm-5-2"),
+        ["codex-native"],
+        {"codex-native": ["glm-5-2"]},
+        gateway_backed=False,
+    )
+    assert selection is not None and selection.model == "glm-5-2"
+
+
+@pytest.mark.asyncio
+async def test_session_reports_judge_timeout_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from omnigent.server import routing_backend
+
+    class SlowJudge:
+        async def route(self, message: str, available_models: dict[str, list[str]]) -> None:
+            await asyncio.sleep(1)
+
+    external = FakeRoutingClient(None)
+    caps = FakeCaps(
+        routing_client=external,
+        routing_backends=RoutingBackends(external=external, local=SlowJudge(), non_gateway=True),
+    )
+    monkeypatch.setattr(routing_backend, "NON_GATEWAY_JUDGE_TIMEOUT_S", 0.01)
+    with patch("omnigent.runtime._globals._caps", new=caps):
+        _harness, _model, _verdict, error = await route_session_harness(
+            "hello",
+            harness_candidates=("claude-native",),
+            catalog={"claude-native": ["claude-sonnet-4-6"]},
+            gateway_backed=False,
+            allow_static_fallback=False,
+        )
+    assert error == "Routing unavailable: judge timed out"

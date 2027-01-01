@@ -18,6 +18,7 @@ import pkgutil
 
 import omnigent.tools.builtins as _builtins_pkg
 from omnigent.tools.base import Tool
+from omnigent.tools.browser_agent_tools import ADVANCED_BROWSER_TOOL_NAMES
 from omnigent.tools.builtins import (
     BUILTIN_NAMES,
     INSTANTIABLE_BUILTINS,
@@ -147,8 +148,7 @@ def test_builtin_names_size_matches_registry() -> None:
                 "update_comment",
                 # sys_list_models / sys_advise_models: auto-registered
                 # by ToolManager alongside the sub-agent dispatch grant.
-                # sys_advise_models is only included when smart routing
-                # is enabled (RuntimeCaps.routing_client is set).
+                # sys_advise_models additionally requires spawn.
                 "sys_list_models",
                 "sys_advise_models",
                 # Embedded-browser tools: always registered (schema-only
@@ -161,6 +161,7 @@ def test_builtin_names_size_matches_registry() -> None:
                 "browser_screenshot",
                 "ui_open_file",
             }
+            | ADVANCED_BROWSER_TOOL_NAMES
         )
         == BUILTIN_NAMES
     )

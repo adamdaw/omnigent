@@ -465,8 +465,11 @@ UNRESOLVED_ATTACHMENT_MARKER_PATTERN = r"\[Attachment [^\]]+ could not be loaded
 
 # TUI forwarders strip local file paths from mirrored chat bubbles.
 # Codex's binary file inputs also use the "[Attached file: ...]" shape.
+# Only absolute paths are materialized uploads; a workspace-relative marker is
+# an inline "@file" mention from the web composer and stays in the sentence.
 ATTACHMENT_MARKER_STRIP_PATTERN = (
-    rf"\[Attached(?: file)?:[^\]]*\]|{UNRESOLVED_ATTACHMENT_MARKER_PATTERN}"
+    r"\[Attached(?: file)?: (?:/|[A-Za-z]:[\\/]|\\\\)[^\]]*\]"
+    rf"|{UNRESOLVED_ATTACHMENT_MARKER_PATTERN}"
 )
 
 
@@ -579,6 +582,11 @@ def framework_notice_block(source_metadata: Mapping[str, object]) -> dict[str, o
     return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "source_metadata": dict(source_metadata)}
 
 
+def text_notice_block(text: str) -> dict[str, object]:
+    """Build transient model context carrying plain text, e.g. policy context."""
+    return {"type": FRAMEWORK_NOTICE_BLOCK_TYPE, "text": text}
+
+
 def framework_notices(content: object) -> list[str]:
     """Extract transient framework notices from structured content."""
     if not isinstance(content, list):
@@ -587,7 +595,9 @@ def framework_notices(content: object) -> list[str]:
     for block in content:
         if not isinstance(block, dict) or block.get("type") != FRAMEWORK_NOTICE_BLOCK_TYPE:
             continue
-        text = resize_notice(block.get("source_metadata"))
+        text = block.get("text")
+        if not isinstance(text, str):
+            text = resize_notice(block.get("source_metadata"))
         if text:
             notices.append(text)
     return notices

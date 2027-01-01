@@ -45,7 +45,11 @@ from omnigent.harnesses.pi_native.auth_command import (
     AUTH_DIR_NAME,
     wrap_auth_command,
 )
-from omnigent.harnesses.pi_native.model_scope import ScopableModel, scope_models
+from omnigent.harnesses.pi_native.model_scope import (
+    SCOPE_RESOLVER_TIMEOUT_S,
+    ScopableModel,
+    scope_models,
+)
 from omnigent.inner._proc import kill_tree, spawn_kwargs
 from omnigent.models import model_catalog
 from omnigent.models.databricks_model_discovery import preferred_served_claude_model
@@ -129,8 +133,8 @@ _DATABRICKS_ANTHROPIC_GATEWAY_PATH = "/ai-gateway/anthropic"
 
 # The Databricks Unity Gateway exposes one surface per protocol under the same
 # workspace origin: Codex/OpenAI-Responses at ``/codex/v1`` and Anthropic
-# Messages at ``/anthropic``. ``isaac configure codex`` writes the Codex
-# base_url; pi-native rewrites it to the Anthropic surface Pi speaks natively.
+# Messages at ``/anthropic``. The Codex base_url comes from a wrapper's
+# Codex setup; pi-native rewrites it to the Anthropic surface Pi speaks natively.
 _DATABRICKS_GATEWAY_CODEX_SUFFIX = "/codex/v1"
 _DATABRICKS_GATEWAY_ANTHROPIC_SUFFIX = "/anthropic"
 
@@ -344,7 +348,7 @@ class PiProviderConfig:
             "start a new Pi session."
         )
 
-    def to_models_config(self) -> _PiModelsConfig:
+    def to_models_config(self, *, client_surface: str | None = None) -> _PiModelsConfig:
         """Render this provider as a Pi ``models.json`` mapping."""
         models: list[_PiModelEntry] = list(self.extra_models)
         additional: dict[str, _PiProviderPayload] = dict(self.additional_providers)
@@ -399,7 +403,10 @@ class PiProviderConfig:
             if is_databricks_ai_gateway_url(payload["baseUrl"]):
                 # Copy rather than mutate: additional payloads are shared across renders.
                 headers = with_gateway_attribution(
-                    payload.get("headers"), PI_AGENT, payload["baseUrl"]
+                    payload.get("headers"),
+                    PI_AGENT,
+                    payload["baseUrl"],
+                    client_surface=client_surface,
                 )
                 providers[provider_id] = {**payload, "headers": headers}
         return {"providers": providers}
@@ -528,13 +535,9 @@ def pi_own_login_model_options(agent_dir: Path | None = None) -> list[dict[str, 
         qualified as ``provider/model`` — the reference form Pi's ``--model``
         resolves natively against its own providers.
     """
-    root = agent_dir if agent_dir is not None else global_pi_agent_dir()
-    entries = _pi_own_login_models(root)
-    patterns = _pi_enabled_model_patterns(root)
-    if patterns:
-        scoped = scope_models(patterns, entries)
-        if scoped:
-            entries = scoped
+    entries = _pi_own_login_scoped_models(
+        agent_dir if agent_dir is not None else global_pi_agent_dir()
+    )
     return [
         {
             "id": entry.reference,
@@ -543,6 +546,75 @@ def pi_own_login_model_options(agent_dir: Path | None = None) -> list[dict[str, 
         }
         for entry in sorted(entries, key=lambda entry: entry.reference)
     ]
+
+
+def _pi_own_login_scoped_models(
+    root: Path, *, resolver_timeout_s: float = SCOPE_RESOLVER_TIMEOUT_S
+) -> list[ScopableModel]:
+    """Pi's own-login inventory narrowed by ``enabledModels``, in Pi's scope order.
+
+    :param root: Pi agent dir whose config to read.
+    :param resolver_timeout_s: Seconds Pi's resolver subprocess may run.
+    :returns: The scoped models, or the full inventory when curation is unset,
+        unmatched or unavailable (Pi's own fallback).
+    """
+    entries = _pi_own_login_models(root)
+    patterns = _pi_enabled_model_patterns(root)
+    if patterns:
+        scoped = scope_models(patterns, entries, timeout=resolver_timeout_s)
+        if scoped:
+            entries = scoped
+    return entries
+
+
+def pi_own_login_routing_models(
+    agent_dir: Path | None = None,
+    *,
+    resolver_timeout_s: float = SCOPE_RESOLVER_TIMEOUT_S,
+    scoped: bool = True,
+) -> tuple[list[ScopableModel], dict[str, str]]:
+    """List Pi's own-login models for routing, with each custom provider's endpoint.
+
+    Order is Pi's ``enabledModels`` order (else ``models.json`` declaration
+    order), with ``settings.json`` ``defaultProvider``'s models moved first:
+    routing reads a worker's list as cheapest first, so the provider Pi opens
+    by default takes simple work and the others follow as fallbacks.
+
+    :param agent_dir: Pi agent dir override (tests); defaults to the host's own.
+    :param resolver_timeout_s: Seconds Pi's ``enabledModels`` resolver may run.
+    :param scoped: ``False`` skips ``enabledModels`` (and its resolver
+        subprocess), listing every model Pi's ``--model`` can address.
+    :returns: The ordered models, and ``models.json`` provider id -> ``baseUrl``.
+    """
+    root = agent_dir if agent_dir is not None else global_pi_agent_dir()
+    entries = (
+        _pi_own_login_scoped_models(root, resolver_timeout_s=resolver_timeout_s)
+        if scoped
+        else _pi_own_login_models(root)
+    )
+    default_provider = _read_json_object(root / "settings.json").get("defaultProvider")
+    entries.sort(key=lambda entry: entry.provider != default_provider)
+    declared = _read_json_object(root / "models.json").get("providers")
+    base_urls: dict[str, str] = {}
+    for provider_id, payload in declared.items() if _is_str_object_dict(declared) else ():
+        base_url = payload.get("baseUrl") if _is_str_object_dict(payload) else None
+        if isinstance(base_url, str) and base_url:
+            base_urls[provider_id] = base_url
+    return entries, base_urls
+
+
+def pi_own_login_defaults(agent_dir: Path) -> tuple[str | None, str | None]:
+    """Return the ``defaultProvider`` and ``defaultModel`` from Pi's ``settings.json``.
+
+    :param agent_dir: Pi agent dir whose settings to read.
+    :returns: Each value, or ``None`` when unset or not a non-empty string.
+    """
+    settings = _read_json_object(agent_dir / "settings.json")
+    provider, model = settings.get("defaultProvider"), settings.get("defaultModel")
+    return (
+        provider if isinstance(provider, str) and provider else None,
+        model if isinstance(model, str) and model else None,
+    )
 
 
 def pi_own_login_model_arg(selection: str) -> str | None:
@@ -668,10 +740,21 @@ def _default_claude_model_from(entries: list[_PiModelEntry]) -> str | None:
 
 def _select_databricks_claude_model(model: str | None, claude_models: list[_PiModelEntry]) -> str:
     """Resolve an implicit Databricks default to an equivalent served Claude id."""
-    selected_model = (
-        model or model_catalog.resolve_catalog_model("databricks", family="claude").model_id
-    )
-    if model is not None or not claude_models:
+    if model:
+        return model
+    try:
+        selected_model = model_catalog.resolve_catalog_model(
+            "databricks", family="claude"
+        ).model_id
+    except model_catalog.ModelResolutionError:
+        # The catalog only ranks the served ids, so an unreachable catalog must
+        # not cost the launch its provider when the workspace listed Claude models.
+        fallback = _default_claude_model_from(claude_models)
+        if fallback is None:
+            raise
+        _LOGGER.warning("pi-native: model catalog unavailable; using served model %s", fallback)
+        return fallback
+    if not claude_models:
         return selected_model
     served_model = preferred_served_claude_model(
         (model_id for item in claude_models if isinstance((model_id := item.get("id")), str)),
@@ -1346,10 +1429,10 @@ def _with_configured_default_limits(
 def _cli_config_pi_provider(entry: ProviderEntry, *, model: str | None) -> PiProviderConfig | None:
     """Resolve a Codex ``cli-config`` Databricks-gateway provider into Pi config.
 
-    The common enterprise setup: ``isaac configure codex`` writes a custom
-    ``[model_providers.X]`` table (base_url + token-printing ``auth`` command)
-    into ``~/.codex/config.toml`` and ``omnigent setup`` adopts it as a
-    ``cli-config`` provider. Codex-native routes through that table; pi-native
+    The common enterprise setup: a custom ``[model_providers.X]`` table
+    (base_url + token-printing ``auth`` command) in ``~/.codex/config.toml``,
+    which ``omnigent setup`` adopts as a ``cli-config`` provider. Codex-native
+    routes through that table; pi-native
     used to return ``None`` here — silently falling back to Pi's own
     ``/login`` (often stale creds) — which is the bug this fixes.
 
@@ -1966,6 +2049,8 @@ def pi_native_provider_launch(
     *,
     selection: str | None = None,
     global_agent_dir: Path | None = None,
+    client_surface: str | None = None,
+    pi_env: Mapping[str, str] | None = None,
 ) -> PiNativeLaunch:
     """Write the managed config and return the launch env + CLI args for Pi.
 
@@ -1978,12 +2063,15 @@ def pi_native_provider_launch(
         model. When that provider no longer serves the model, the provider that
         does is used instead.
     :param global_agent_dir: User root resolved against the session workspace.
+    :param pi_env: Environment the Pi terminal will start with, after overrides
+        and exclusions; host MCP placeholders resolve against it. Defaults to
+        ``os.environ``.
     :returns: The launch env, CLI args and any effort warning.
     :raises ValueError: If no generated provider serves the selected model.
     """
     # Render once and reuse: rendering logs how an uncataloged model was routed,
     # and this function both writes the config and reads it back for --provider.
-    rendered = provider.to_models_config()
+    rendered = provider.to_models_config(client_surface=client_surface)
     # Resolve which provider the selected model lives in. Non-Claude models
     # (GLM, GPT, Llama…) are in secondary providers; Claude models are in the
     # primary provider. Read the rendered config so family fallbacks agree.
@@ -2027,6 +2115,7 @@ def pi_native_provider_launch(
         global_agent_dir=global_agent_dir
         if global_agent_dir is not None
         else global_pi_agent_dir(),
+        pi_env=pi_env,
     )
     env = {PI_CODING_AGENT_DIR_ENV_VAR: str(agent_dir)}
     if os.name == "posix" and any(

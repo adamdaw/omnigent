@@ -94,15 +94,25 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "canvas": False,
         "arca_shutdown_warnings": False,
         "import_review": False,
-        "custom_agents_settings_ui": False,
-        "sidebar_grouping_ui": False,
-        "workspace_content_search": False,
-        "grid_sessions_display_ui": False,
-        "automations_v2": False,
+        "sidebar_grouping_ui": True,
+        "workspace_content_search": True,
+        "grid_sessions_display_ui": True,
+        "automations_v2": True,
         "splittable_terminal_view_ui": False,
+        "sidebar_windowed_rows": False,
+        "chat_composer_codemirror": False,
+        "workflows": False,
+        "session_overview": False,
+        "project_kanban": True,
+        "project_repository_creation": True,
+        "quick_pick_palette": False,
         "session_orchestration": True,
+        "sibling_sessions": True,
         "codex_plan_at_launch": True,
+        "workspace_direct_access": False,
+        "workspace_api_server_access": False,
     }
+    assert data["sibling_sessions"] is True
     # Compatibility field for frontend builds predating the nested map.
     assert data["harness_install_enabled"] is False
     # installable_harnesses is the allowlist the SPA offers setup for; blank
@@ -111,10 +121,29 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert data["installable_harnesses"] == []
     # Gates the web's archive worktree prompt; older servers omit it.
     assert data["archive_worktree_cleanup"] is True
+    assert data["scheduled_task_worktrees"] is True
     # Gates the palette's grouped session search; older servers omit it.
     assert data["session_search_scope"] is True
+    assert data["session_mute"] is True
+    # Lets sys_session_list scope archive-inclusive listings server-side.
+    assert data["session_list_scoped_archives"] is True
     # Gates the automation dialog's Session control; older servers reject the fields.
     assert data["scheduled_task_session_modes"] is True
+    assert data["scheduled_task_subhour"] is True
+    # The one_time_automations release feature is off by default.
+    assert data["scheduled_task_one_time"] is False
+    # Lets the trigger form save its header; older servers would send it to the model.
+    assert data["scheduled_task_trigger_headers"] is True
+    assert data["automation_trigger_poll_minutes"] == 10
+    # Lets automation forms accept long instructions; older servers deliver 8,000.
+    assert data["session_message_max_chars"] == 32_000
+    assert data["scheduled_task_harness_settings"] is True
+    # Lets sys_session_create refuse permission_mode on servers that would ignore it.
+    assert data["session_create_permission_modes"] is True
+    # Lets sys_session_create refuse workflow_id on servers that would ignore it.
+    assert data["session_create_workflow_id"] is True
+    # Gates the automation picker's approval-skipping modes; older servers reject them.
+    assert data["scheduled_task_approval_skipping_modes"] is True
     assert data["agent_detail"] is True
     assert data["agent_config_edit"] is True
     # Gates the web's /clear for native sessions; older servers reject it.
@@ -123,6 +152,12 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     # Browser-posted despite its prefix; runner-only events stay unadvertised.
     assert "external_btw_dismiss" in data["session_event_types"]
     assert "external_output_text_delta" not in data["session_event_types"]
+    # Gates the web's claude-sdk /clear, which older servers list "clear" without.
+    assert data["session_claude_sdk_clear"] is True
+    # Gates the Codex forwarder's non-blocking async question cards.
+    assert data["codex_nonblocking_decline"] is True
+    # Gates the web's /rewind and the items type filter its picker uses.
+    assert data["session_rewind"] is True
     # This app wires no project store, so automations cannot take a project.
     assert data["scheduled_task_projects"] is False
     # This app wires no scheduled-task store, so it has no automations to offer.
@@ -141,6 +176,12 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert ServerInfoResponse.model_validate(data).agent_config_edit is False
     del data["session_event_types"]
     assert ServerInfoResponse.model_validate(data).session_event_types == []
+    del data["session_claude_sdk_clear"]
+    assert ServerInfoResponse.model_validate(data).session_claude_sdk_clear is False
+    del data["codex_nonblocking_decline"]
+    assert ServerInfoResponse.model_validate(data).codex_nonblocking_decline is False
+    del data["session_rewind"]
+    assert ServerInfoResponse.model_validate(data).session_rewind is False
     del data["automations_enabled"]
     assert ServerInfoResponse.model_validate(data).automations_enabled is False
 
@@ -287,26 +328,29 @@ def _sources_caps(*, external: bool, local: bool, factory: bool) -> object:
         # Nothing configured at all.
         (
             _sources_caps(external=False, local=False, factory=False),
-            {"external": False, "oss": False},
+            {"external": False, "oss": False, "external_non_gateway": False},
         ),
         # The workspace Unity Gateway alone: no fallback for an ungatewayed harness.
         (
             _sources_caps(external=True, local=False, factory=False),
-            {"external": True, "oss": False},
+            {"external": True, "oss": False, "external_non_gateway": False},
         ),
         # The built-in judge alone.
         (
             _sources_caps(external=False, local=True, factory=False),
-            {"external": False, "oss": True},
+            {"external": False, "oss": True, "external_non_gateway": False},
         ),
         # Both — the normal Databricks posture, and the only one that can serve
         # a gateway-backed AND an ungatewayed harness.
-        (_sources_caps(external=True, local=True, factory=False), {"external": True, "oss": True}),
+        (
+            _sources_caps(external=True, local=True, factory=False),
+            {"external": True, "oss": True, "external_non_gateway": False},
+        ),
         # A managed deployment supplies its own client from the factory; that
         # counts as an OSS source, exactly as smart_routing_enabled treats it.
         (
             _sources_caps(external=False, local=False, factory=True),
-            {"external": False, "oss": True},
+            {"external": False, "oss": True, "external_non_gateway": False},
         ),
     ],
 )
@@ -348,7 +392,11 @@ async def test_info_reports_routing_on_for_a_backends_only_deployment(
     resp = await client.get("/v1/info")
     data = resp.json()
     assert data["smart_routing_enabled"] is True
-    assert data["smart_routing_sources"] == {"external": True, "oss": False}
+    assert data["smart_routing_sources"] == {
+        "external": True,
+        "oss": False,
+        "external_non_gateway": False,
+    }
 
 
 async def test_info_classifies_a_legacy_single_routing_client_as_the_oss_judge(
@@ -369,7 +417,11 @@ async def test_info_classifies_a_legacy_single_routing_client_as_the_oss_judge(
     resp = await client.get("/v1/info")
     data = resp.json()
     assert data["smart_routing_enabled"] is True
-    assert data["smart_routing_sources"] == {"external": False, "oss": True}
+    assert data["smart_routing_sources"] == {
+        "external": False,
+        "oss": True,
+        "external_non_gateway": False,
+    }
 
 
 # ── GET /v1/me ───────────────────────────────────────────
@@ -384,3 +436,26 @@ async def test_me_returns_null_user_without_auth(client: httpx.AsyncClient) -> N
     # is_admin is always present (mode-agnostic admin signal) and false
     # for an unauthenticated / no-permission-store caller.
     assert data["is_admin"] is False
+
+
+async def test_info_advertises_opted_in_external_non_gateway(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.routing_backend import RoutingBackends
+
+    backends = RoutingBackends(external=_external_client(), non_gateway=True)
+    monkeypatch.setattr(
+        "omnigent.runtime._globals._caps",
+        SimpleNamespace(
+            routing_backends=backends,
+            routing_client=backends.external,
+            policy_llm_connection_factory=None,
+        ),
+        raising=False,
+    )
+    response = await client.get("/v1/info")
+    assert response.json()["smart_routing_sources"] == {
+        "external": True,
+        "oss": False,
+        "external_non_gateway": True,
+    }

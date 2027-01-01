@@ -141,13 +141,23 @@ export function openTerminalLink(
     const target = withBasePath(sameOriginSessionPath);
     const currentPath = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (target !== currentPath) {
-      window.history.pushState(null, "", target);
+      window.history.pushState(nextRouterHistoryState(), "", target);
       window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
     }
     return;
   }
   if (!parseHttpUrl(uri)) return;
   window.open(uri, "_blank", "noopener,noreferrer");
+}
+
+/**
+ * A history entry in React Router's format, one past the current one, so the router
+ * (and Back's first-entry boundary) still know where this entry sits.
+ */
+function nextRouterHistoryState(): { usr: null; key: string; idx: number } | null {
+  const index = (window.history.state as { idx?: unknown } | null)?.idx;
+  if (typeof index !== "number") return null;
+  return { usr: null, key: Math.random().toString(36).slice(2, 10), idx: index + 1 };
 }
 
 function sameOriginSessionLink(uri: string): string | null {
@@ -286,6 +296,200 @@ export function terminalKeyEventPayload(event: KeyboardEvent): string | null {
     if (event.key === "ArrowRight") return CMD_RIGHT_LINE_END;
   }
   return null;
+}
+
+/**
+ * Detect whether the current browser uses a mobile virtual keyboard whose
+ * IME composition path conflicts with xterm.js's ``CompositionHelper``.
+ *
+ * Desktop browsers (including desktop CJK IMEs) keep xterm's native path;
+ * mobile touch browsers (Android Gboard / Samsung Keyboard, iOS Safari) emit
+ * ``keyCode === 229`` + ``composition*`` + ``input`` sequences against an
+ * accumulated helper textarea, which causes xterm's ``CompositionHelper`` to
+ * duplicate and scramble words (e.g. re-composing prior words in the buffer).
+ */
+export function shouldUseMobileTerminalInputGuard(): boolean {
+  if (typeof window === "undefined" || typeof navigator === "undefined") return false;
+  if (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) return true;
+  return window.matchMedia?.("(pointer: coarse)").matches === true;
+}
+
+/**
+ * Install a capture-phase mobile IME input guard on *container* targeting
+ * xterm's helper *textarea*.
+ *
+ * Registered on *container* (an ancestor of *textarea*) with ``capture: true``
+ * so it runs strictly BEFORE xterm's own capture-phase ``keydown``/``input``
+ * and bubble-phase ``composition*`` listeners on *textarea*. Keeps
+ * ``textarea.value`` empty between commits so mobile soft keyboards never
+ * re-compose earlier words in the sentence, emits each finalized composition
+ * or ``insertText`` payload once, and translates empty-textarea mobile
+ * ``deleteContentBackward`` / ``insertLineBreak`` events into DEL / CR.
+ *
+ * Real non-IME hardware keys (``keyCode !== 229 && !isComposing``) and pastes
+ * (``insertFromPaste``) pass through untouched to xterm.
+ */
+export function attachMobileTerminalInputGuard(
+  container: HTMLElement,
+  textarea: HTMLTextAreaElement,
+  sendInput: (data: string) => void,
+  signal: AbortSignal,
+): void {
+  let composing = false;
+  let lastCompositionData = "";
+  let suppressBeforeInputType: string | null = null;
+  let handledDeleteInBeforeInput = false;
+
+  const isTarget = (event: Event): boolean => event.target === textarea;
+
+  container.addEventListener(
+    "keydown",
+    (event) => {
+      if (!isTarget(event)) return;
+      if (event.keyCode === 229 || event.isComposing) {
+        // Keep xterm's CompositionHelper._handleAnyTextareaChanges out of the
+        // mobile IME path; compositionend / beforeinput / input emit cleanly.
+        event.stopPropagation();
+        return;
+      }
+      if (!composing) {
+        if (event.key === "Backspace") {
+          suppressBeforeInputType = "deleteContentBackward";
+          queueMicrotask(() => {
+            if (suppressBeforeInputType === "deleteContentBackward") {
+              suppressBeforeInputType = null;
+            }
+          });
+        } else if (event.key === "Enter") {
+          suppressBeforeInputType = "insertLineBreak";
+          queueMicrotask(() => {
+            if (suppressBeforeInputType === "insertLineBreak") {
+              suppressBeforeInputType = null;
+            }
+          });
+        }
+      }
+    },
+    { capture: true, signal },
+  );
+
+  container.addEventListener(
+    "compositionstart",
+    (event) => {
+      if (!isTarget(event)) return;
+      composing = true;
+      lastCompositionData = "";
+      event.stopPropagation();
+    },
+    { capture: true, signal },
+  );
+
+  container.addEventListener(
+    "compositionupdate",
+    (event) => {
+      if (!isTarget(event)) return;
+      composing = true;
+      lastCompositionData = event.data ?? "";
+      event.stopPropagation();
+    },
+    { capture: true, signal },
+  );
+
+  container.addEventListener(
+    "compositionend",
+    (event) => {
+      if (!isTarget(event)) return;
+      event.stopPropagation();
+      const committed = event.data ?? lastCompositionData;
+      composing = false;
+      lastCompositionData = "";
+      textarea.value = "";
+      if (committed.length > 0) {
+        sendInput(committed);
+      }
+    },
+    { capture: true, signal },
+  );
+
+  container.addEventListener(
+    "beforeinput",
+    (event) => {
+      if (!isTarget(event)) return;
+      const inputType = event.inputType ?? "";
+      if (
+        composing ||
+        event.isComposing ||
+        inputType === "insertCompositionText" ||
+        inputType === "deleteCompositionText"
+      ) {
+        return;
+      }
+      if (inputType === "deleteContentBackward") {
+        if (suppressBeforeInputType === "deleteContentBackward") {
+          suppressBeforeInputType = null;
+          return;
+        }
+        handledDeleteInBeforeInput = true;
+        queueMicrotask(() => {
+          handledDeleteInBeforeInput = false;
+        });
+        event.preventDefault();
+        event.stopPropagation();
+        textarea.value = "";
+        sendInput("\x7f");
+        return;
+      }
+      if (inputType === "insertLineBreak" || inputType === "insertParagraph") {
+        if (suppressBeforeInputType === "insertLineBreak") {
+          suppressBeforeInputType = null;
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        textarea.value = "";
+        sendInput("\r");
+      }
+    },
+    { capture: true, signal },
+  );
+
+  container.addEventListener(
+    "input",
+    (event) => {
+      if (!isTarget(event)) return;
+      const inputEvent = event as InputEvent;
+      const inputType = inputEvent.inputType ?? "";
+      if (inputType === "insertFromPaste") return;
+      if (
+        composing ||
+        inputEvent.isComposing ||
+        inputType === "insertCompositionText" ||
+        inputType === "insertFromComposition" ||
+        inputType === "deleteCompositionText"
+      ) {
+        event.stopPropagation();
+        return;
+      }
+      if (inputType === "deleteContentBackward") {
+        event.stopPropagation();
+        textarea.value = "";
+        if (!handledDeleteInBeforeInput) {
+          sendInput("\x7f");
+        }
+        handledDeleteInBeforeInput = false;
+        return;
+      }
+      if (inputType === "insertText" || inputType === "insertReplacementText") {
+        event.stopPropagation();
+        const data = inputEvent.data ?? "";
+        textarea.value = "";
+        if (data.length > 0) {
+          sendInput(data);
+        }
+      }
+    },
+    { capture: true, signal },
+  );
 }
 
 // Reused across keystrokes — allocating a fresh TextEncoder per keypress
@@ -741,6 +945,12 @@ export class TerminalSession {
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
     this.term.open(container);
+    // Harden xterm's helper textarea against mobile predictive autocomplete.
+    if (this.term.textarea) {
+      this.term.textarea.setAttribute("autocomplete", "off");
+      this.term.textarea.setAttribute("data-gramm", "false");
+      this.term.textarea.setAttribute("data-enable-grammarly", "false");
+    }
     // Load the GPU renderer after open() (it needs the mounted canvas).
     // Falls back to the DOM renderer when WebGL is unavailable.
     this.webgl = loadWebglRenderer(this.term);
@@ -762,6 +972,18 @@ export class TerminalSession {
     // closed" overlay on top of the freshly-connecting terminal.
     this.listenerCtl = new AbortController();
     const { signal } = this.listenerCtl;
+
+    // On mobile touch browsers, intercept virtual-keyboard IME composition on
+    // the container before xterm's CompositionHelper can accumulate/duplicate
+    // text in its helper textarea.
+    if (this.term.textarea && shouldUseMobileTerminalInputGuard()) {
+      attachMobileTerminalInputGuard(
+        container,
+        this.term.textarea,
+        (data) => this.term.input(data, true),
+        signal,
+      );
+    }
 
     // Capture browser copy gestures before xterm's own listener can write.
     // Selections and program requests share consent; Ctrl+C stays SIGINT.
@@ -987,6 +1209,50 @@ export class TerminalSession {
    */
   focus(): void {
     this.term.focus();
+  }
+
+  /** Paste without Enter, waiting briefly for safe multiline input support. */
+  pasteCommand(text: string, onResult: (error: string | null) => void): () => void {
+    const command = text.replace(/\r\n/g, "\n").replace(/\n$/, "");
+    const hasControlCharacters = Array.from(command).some((char) => {
+      const code = char.charCodeAt(0);
+      return (code < 32 && code !== 9 && code !== 10) || (code >= 127 && code <= 159);
+    });
+    if (hasControlCharacters || this.disposed || this.ws.readyState !== WebSocket.OPEN) {
+      onResult(
+        hasControlCharacters
+          ? "This command contains terminal control characters."
+          : "The shell is not connected. Nothing was sent.",
+      );
+      return () => {};
+    }
+    let finished = false;
+    let listener: { dispose: () => void } | undefined;
+    let timer: number | undefined;
+    const cancel = () => {
+      finished = true;
+      listener?.dispose();
+      window.clearTimeout(timer);
+      this.listenerCtl.signal.removeEventListener("abort", cancel);
+    };
+    const tryPaste = () => {
+      if (finished || (/[\n\t]/.test(command) && !this.term.modes.bracketedPasteMode)) return;
+      cancel();
+      if (this.ws.readyState !== WebSocket.OPEN) {
+        onResult("The shell disconnected. Nothing was sent.");
+        return;
+      }
+      this.term.paste(command);
+      onResult(null);
+    };
+    listener = this.term.onWriteParsed(tryPaste);
+    timer = window.setTimeout(() => {
+      cancel();
+      onResult("The shell is not ready to safely paste this command. Nothing was sent.");
+    }, 5000);
+    this.listenerCtl.signal.addEventListener("abort", cancel, { once: true });
+    tryPaste();
+    return cancel;
   }
 
   /**

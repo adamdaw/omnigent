@@ -56,7 +56,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -98,6 +98,59 @@ HOOK_REQUEST_TIMEOUT_S = 15.0
 #: ``model_override``, so the child-sessions API can join the two without
 #: a new column or a transcript scan.
 ROUTING_DECISION_LABEL_KEY = "omnigent.routing.decision_id"
+
+#: Labels recording what a routing decision picked and whether the session took
+#: it ("1"/"0"). Stamped with the decision label; absent on older decisions.
+ROUTING_PICKED_MODEL_LABEL_KEY = "omnigent.routing.picked_model"
+ROUTING_APPLIED_LABEL_KEY = "omnigent.routing.applied"
+
+#: Conversation label set at session creation when the dispatching caller named
+#: the session's model explicitly (``sys_session_send`` ``args.model``,
+#: ``sys_session_create`` ``model``, or an explicit ``POST /v1/sessions``
+#: ``model_override`` with this marker). Trust boundary: only the exact value
+#: ``"1"`` paired with a caller-supplied ``model_override`` at create time is
+#: honored; the server strips orphaned or non-``"1"`` values at creation and
+#: rejects client writes via ``PATCH /v1/sessions/{id}``. Smart Routing leaves
+#: such a model alone; an inherited parent model carries no label and is still
+#: routable.
+EXPLICIT_MODEL_LABEL_KEY = "omnigent.dispatch.explicit_model"
+
+#: Session label carrying JSON-serialized create-time hard routing constraints
+#: so server-side first-message routing and pre-dispatch checks enforce them.
+ROUTING_CONSTRAINTS_LABEL_KEY = "omnigent.routing.constraints"
+
+
+def has_explicit_model_label(labels: Mapping[str, str] | None) -> bool:
+    """Return ``True`` only when ``EXPLICIT_MODEL_LABEL_KEY`` is strictly ``"1"``."""
+    return bool(labels) and labels.get(EXPLICIT_MODEL_LABEL_KEY) == "1"
+
+
+def encode_routing_constraints_label(constraints: Any) -> str:
+    """Serialize *constraints* into a compact JSON string for session labels."""
+    return json.dumps(constraints.to_payload(), sort_keys=True, separators=(",", ":"))
+
+
+def parse_routing_constraints_label(labels: Mapping[str, str] | None) -> Any:
+    """Parse ``ROUTING_CONSTRAINTS_LABEL_KEY`` from *labels*, raising on corruption."""
+    if not labels or ROUTING_CONSTRAINTS_LABEL_KEY not in labels:
+        return None
+    raw = labels.get(ROUTING_CONSTRAINTS_LABEL_KEY)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(
+            f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} must be a non-empty JSON object"
+        )
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} contains invalid JSON: {exc}"
+        ) from exc
+    if not isinstance(parsed, Mapping):
+        raise ValueError(f"label {ROUTING_CONSTRAINTS_LABEL_KEY!r} must decode to a JSON object")
+    from omnigent.server.routing_constraints import RoutingConstraints
+
+    return RoutingConstraints.from_payload(parsed)
+
 
 #: Conversation label fingerprinting the prompt a create-time route scored.
 #: A native Smart Routing create routes the prompt the user typed on the
@@ -325,10 +378,10 @@ class SubagentRouteRequest:
     :param parent_model: Model the parent session runs on, e.g.
         ``"databricks-claude-sonnet-4-6"``.
     :param requested_model: Model the spawning agent explicitly asked for
-        in the spawn arguments, if any. Never bypasses the router: the
-        router always decides, the ask is called honored only when the
-        pick names the same arm, and a mismatch is recorded as
-        ``attempted_override``.
+        in the spawn arguments, if any. Takes precedence over automatic
+        routing: a valid, available request is honored without consulting the
+        router, while an invalid, incompatible, or unavailable request is
+        denied with a clear error instead of silently substituted.
     """
 
     harness: str
@@ -338,6 +391,7 @@ class SubagentRouteRequest:
     fork: bool = False
     parent_model: str | None = None
     requested_model: str | None = None
+    constraints: Any = None
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, Any]) -> SubagentRouteRequest:
@@ -345,8 +399,11 @@ class SubagentRouteRequest:
 
         :param payload: Decoded JSON object from the hook script.
         :returns: Parsed request.
-        :raises ValueError: If ``harness`` is missing or not a string.
+        :raises ValueError: If ``harness`` is missing or not a string, or if
+            any hard routing constraint field is malformed.
         """
+        from omnigent.server.routing_constraints import RoutingConstraints
+
         harness = payload.get("harness")
         if not isinstance(harness, str) or not harness.strip():
             raise ValueError("route-subagent body requires a non-empty 'harness' string")
@@ -355,6 +412,7 @@ class SubagentRouteRequest:
         prompt = payload.get("prompt")
         parent_model = payload.get("parent_model")
         requested_model = payload.get("requested_model")
+        constraints = RoutingConstraints.from_payload(payload)
         return cls(
             harness=harness.strip(),
             task_name=task_name[:_TASK_NAME_CAP] if isinstance(task_name, str) else "",
@@ -371,6 +429,7 @@ class SubagentRouteRequest:
             requested_model=(
                 requested_model if isinstance(requested_model, str) and requested_model else None
             ),
+            constraints=constraints,
         )
 
 
@@ -557,6 +616,7 @@ def candidate_models(
     cross_harness: bool = False,
     catalog: Mapping[str, list[str]] | None = None,
     allow_static_fallback: bool = True,
+    gateway_backed: bool = True,
 ) -> dict[str, list[str]]:
     """Build the harness → models map offered to the router.
 
@@ -570,7 +630,7 @@ def candidate_models(
     :param harness: Requesting harness id, e.g. ``"codex-native"``.
     :param cross_harness: ``True`` to also offer the counterpart family.
     :param catalog: Live per-session model catalog keyed by worker name
-        (:func:`omnigent.server.smart_routing.fetch_runner_models`). Preferred
+        (:func:`omnigent.server.smart_routing.fetch_runner_models_with_ordering`). Preferred
         over the static table so a model generation the workspace serves today
         isn't treated as unservable; the static table fills any harness the
         catalog has no row for.
@@ -604,8 +664,9 @@ def candidate_models(
         # Offer each model under the spelling the gateway serves, so the
         # spawn's model matches what routing resolves to; dedupe when the
         # catalog carries both spellings.
-        models = list(dict.fromkeys(apply_servable_alias(m) for m in models))
-        models = _with_unadvertised_arms(models, family)
+        if gateway_backed:
+            models = list(dict.fromkeys(apply_servable_alias(m) for m in models))
+            models = _with_unadvertised_arms(models, family)
         if models:
             result[candidate] = models
     return result
@@ -688,9 +749,13 @@ async def resolve_subagent_route(
     caps: Any = None,
     available_models: dict[str, list[str]] | None = None,
     catalog: Mapping[str, list[str]] | None = None,
+    catalog_ordering: Mapping[str, bool] | None = None,
+    catalog_verified: Mapping[str, bool] | None = None,
+    pi_local_providers: Mapping[str, Sequence[str]] | None = None,
     cross_harness: bool = False,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
     persist: Callable[[RoutingDecisionData], Awaitable[None]] | None = None,
 ) -> SubagentRouteDecision:
     """Decide what happens to one native-subagent spawn.
@@ -729,8 +794,12 @@ async def resolve_subagent_route(
         available_models,
         catalog,
         cross_harness,
+        catalog_ordering=catalog_ordering,
+        catalog_verified=catalog_verified,
+        pi_local_providers=pi_local_providers,
         gateway_backed=gateway_backed,
         allow_static_fallback=allow_static_fallback,
+        constraints=constraints if constraints is not None else req.constraints,
     )
     if persist is not None:
         try:
@@ -738,6 +807,312 @@ async def resolve_subagent_route(
         except Exception:
             _logger.exception("route-subagent: decision persist failed for session=%s", session_id)
     return decision
+
+
+def _explicit_harness_candidates(
+    harness: str,
+    *,
+    is_own_harness: bool,
+    available_models: dict[str, list[str]] | None,
+    catalog: Mapping[str, list[str]] | None,
+    catalog_verified: Mapping[str, bool] | None,
+    candidates: Mapping[str, list[str]],
+    gateway_backed: bool,
+) -> tuple[list[str], bool]:
+    """Resolve ``(models, verified)`` for explicit-model checks on *harness*.
+
+    Distinguishes three states so static/unverified fallbacks and payloads that
+    omit ``verified`` metadata never falsely reject valid subscription-CLI
+    models, while verified-empty catalogs still fail clearly instead of falling
+    back to static tables:
+    - Explicitly verified catalog row (``verified=True``, including empty ``[]``)
+      or an explicit caller-supplied ``available_models`` allowlist
+    - Unverified / missing-provenance live row or static fallback (``verified=False``)
+    - No catalog at all (``models=[]``, ``verified=False``)
+    """
+    from omnigent.server.smart_routing import apply_servable_alias, catalog_worker_for_harness_any
+
+    if available_models is not None:
+        return list(available_models.get(harness, [])), harness in available_models
+
+    def _prepare_live_row(raw_models: list[str]) -> list[str]:
+        family = harness_family(harness)
+        filtered = [m for m in raw_models if model_in_family(family, m)]
+        if gateway_backed and filtered:
+            filtered = list(dict.fromkeys(apply_servable_alias(m) for m in filtered))
+            filtered = _with_unadvertised_arms(filtered, family)
+        return filtered
+
+    if catalog_verified is not None:
+        v_worker = catalog_worker_for_harness_any(
+            catalog_verified.keys(), harness, allow_self=is_own_harness
+        )
+        if v_worker is not None and catalog_verified[v_worker] is True:
+            raw = list(catalog.get(v_worker, [])) if catalog else []
+            return _prepare_live_row(raw), True
+
+    # Missing or False ``verified`` provenance is always treated as unverified.
+    return list(candidates.get(harness, [])), False
+
+
+def _resolve_explicit_requested_model(
+    req: SubagentRouteRequest,
+    candidates: Mapping[str, list[str]],
+    *,
+    available_models: dict[str, list[str]] | None = None,
+    catalog: Mapping[str, list[str]] | None = None,
+    catalog_verified: Mapping[str, bool] | None = None,
+    pi_local_providers: Mapping[str, Sequence[str]] | None = None,
+    cross_harness: bool,
+    gateway_backed: bool,
+) -> SubagentRouteDecision:
+    """Validate and honor an explicitly requested subagent model.
+
+    Explicit model choices take precedence over automatic routing:
+    - Invalid syntax or an incompatible harness family is denied clearly
+      (except an auto-harness ``cross_harness`` request whose model is
+      compatible with a counterpart harness, which redirects there unless a
+      **verified** counterpart catalog excludes it).
+    - Local ``pi`` ``provider/model`` ids reported by the target runner's
+      ``models.json`` (``pi_local_providers``) are checked without reading
+      server-local disk: declared local models are allowed even under
+      cloud-only verified catalogs, while typos or declared-empty providers are
+      denied even when candidates are empty.
+    - When a **verified** catalog is available for the harness, an offered
+      model is honored directly (rewriting only when a gateway servable alias
+      requires a different wire spelling, preserving variant suffixes like
+      ``[1m]``); an unoffered model — including under a verified-empty catalog
+      — is denied clearly instead of silently substituted.
+    - When only static/unverified candidates, omitted ``verified`` provenance,
+      or no catalog exist for the harness, a syntactically valid,
+      family-compatible request is honored without false rejection.
+    """
+    assert req.requested_model is not None
+    requested = req.requested_model
+    from omnigent.models.model_override import (
+        check_pi_local_providers,
+        is_pi_harness,
+        model_family_mismatch,
+        split_model_variant,
+        validate_model_override,
+    )
+    from omnigent.server.smart_routing import _bare_id, apply_servable_alias
+
+    try:
+        validated = validate_model_override(requested)
+    except ValueError as exc:
+        return SubagentRouteDecision(
+            action="deny",
+            rationale=f"Requested model {requested!r} is invalid: {exc}",
+        )
+
+    if is_pi_harness(req.harness):
+        matched_local, local_error = check_pi_local_providers(validated, pi_local_providers)
+        if matched_local:
+            if local_error is not None:
+                return SubagentRouteDecision(
+                    action="deny",
+                    rationale=f"Requested model {requested!r} is not available: {local_error}",
+                )
+            return SubagentRouteDecision(
+                action="allow",
+                model=validated,
+                rationale=f"Explicitly requested local pi model {requested} honored.",
+            )
+
+    base_req, variant_suffix = split_model_variant(validated)
+    requested_bare = _bare_id(validated)
+    aliased_base = apply_servable_alias(base_req) if gateway_backed else base_req
+    mismatch = model_family_mismatch(req.harness, validated)
+    if mismatch is not None:
+        if cross_harness:
+            counterpart_harnesses: list[str] = [h for h in candidates if h != req.harness]
+            default_counterpart = _COUNTERPART_HARNESS.get(req.harness)
+            if (
+                available_models is None
+                and default_counterpart is not None
+                and default_counterpart not in counterpart_harnesses
+            ):
+                counterpart_harnesses.append(default_counterpart)
+
+            verified_deny_rationale: str | None = None
+            for candidate_harness in counterpart_harnesses:
+                if model_family_mismatch(candidate_harness, validated) is not None:
+                    continue
+                counterpart_models, counterpart_verified = _explicit_harness_candidates(
+                    candidate_harness,
+                    is_own_harness=False,
+                    available_models=available_models,
+                    catalog=catalog,
+                    catalog_verified=catalog_verified,
+                    candidates=candidates,
+                    gateway_backed=gateway_backed,
+                )
+                matched = next(
+                    (m for m in counterpart_models if _bare_id(m) == requested_bare), None
+                )
+                if matched is not None:
+                    matched_base, _ = split_model_variant(matched)
+                    redirect_model = (
+                        f"{matched_base}{variant_suffix}" if variant_suffix else matched
+                    )
+                    return SubagentRouteDecision(
+                        action="redirect",
+                        model=redirect_model,
+                        harness=candidate_harness,
+                        rationale=(
+                            f"Explicitly requested model {requested} honored via "
+                            f"{candidate_harness}/{redirect_model}."
+                        ),
+                    )
+                if counterpart_verified:
+                    if counterpart_models:
+                        sample = ", ".join(counterpart_models[:8])
+                        suffix = (
+                            f" (+{len(counterpart_models) - 8} more)"
+                            if len(counterpart_models) > 8
+                            else ""
+                        )
+                        verified_deny_rationale = (
+                            f"Requested model {requested!r} is not available for harness "
+                            f"{candidate_harness!r}. Available models: {sample}{suffix}."
+                        )
+                    else:
+                        verified_deny_rationale = (
+                            f"Requested model {requested!r} is not available for harness "
+                            f"{candidate_harness!r}: verified model catalog lists no available "
+                            "models."
+                        )
+                    continue
+
+                redirect_model = (
+                    f"{aliased_base}{variant_suffix}"
+                    if (gateway_backed and aliased_base != base_req)
+                    else validated
+                )
+                return SubagentRouteDecision(
+                    action="redirect",
+                    model=redirect_model,
+                    harness=candidate_harness,
+                    rationale=(
+                        f"Explicitly requested model {requested} honored via "
+                        f"{candidate_harness}/{redirect_model} "
+                        "(counterpart catalog is unverified)."
+                    ),
+                )
+            if verified_deny_rationale is not None:
+                return SubagentRouteDecision(
+                    action="deny",
+                    rationale=verified_deny_rationale,
+                )
+        return SubagentRouteDecision(
+            action="deny",
+            rationale=(
+                f"Requested model {requested!r} is incompatible with harness "
+                f"{req.harness!r}: {mismatch}"
+            ),
+        )
+
+    own_candidates, own_verified = _explicit_harness_candidates(
+        req.harness,
+        is_own_harness=True,
+        available_models=available_models,
+        catalog=catalog,
+        catalog_verified=catalog_verified,
+        candidates=candidates,
+        gateway_backed=gateway_backed,
+    )
+    matched = next((m for m in own_candidates if _bare_id(m) == requested_bare), None)
+    if matched is not None:
+        matched_base, _ = split_model_variant(matched)
+        # Preserve variant suffixes like ``[1m]`` verbatim; only rewrite when
+        # gateway aliasing requires a distinct servable wire base id (e.g.
+        # ``databricks-glm-5-2[1m]`` -> ``system.ai.glm-5-2[1m]``).
+        if gateway_backed and aliased_base == matched_base and aliased_base != base_req:
+            rewritten = f"{aliased_base}{variant_suffix}" if variant_suffix else aliased_base
+            return SubagentRouteDecision(
+                action="rewrite",
+                model=rewritten,
+                rationale=(
+                    f"Explicitly requested model {requested} honored (servable as {rewritten})."
+                ),
+            )
+        kept = validated if variant_suffix else matched
+        return SubagentRouteDecision(
+            action="allow",
+            model=kept,
+            rationale=f"Explicitly requested model {requested} honored.",
+        )
+
+    if own_verified:
+        if own_candidates:
+            sample = ", ".join(own_candidates[:8])
+            suffix = f" (+{len(own_candidates) - 8} more)" if len(own_candidates) > 8 else ""
+            return SubagentRouteDecision(
+                action="deny",
+                rationale=(
+                    f"Requested model {requested!r} is not available for harness "
+                    f"{req.harness!r}. Available models: {sample}{suffix}."
+                ),
+            )
+        return SubagentRouteDecision(
+            action="deny",
+            rationale=(
+                f"Requested model {requested!r} is not available for harness "
+                f"{req.harness!r}: verified model catalog lists no available models."
+            ),
+        )
+
+    if gateway_backed and aliased_base != base_req:
+        rewritten = f"{aliased_base}{variant_suffix}" if variant_suffix else aliased_base
+        return SubagentRouteDecision(
+            action="rewrite",
+            model=rewritten,
+            rationale=(
+                f"Explicitly requested model {requested} honored (servable as {rewritten})."
+            ),
+        )
+
+    reason_note = (
+        "(catalog is unverified; allowing explicit choice)."
+        if own_candidates
+        else "(no live model catalog available to verify)."
+    )
+    return SubagentRouteDecision(
+        action="allow",
+        model=validated,
+        rationale=f"Explicitly requested model {requested} honored {reason_note}",
+    )
+
+
+def _enforce_decision_constraints(
+    req: SubagentRouteRequest,
+    decision: SubagentRouteDecision,
+    constraints: Any,
+    *,
+    offered_candidates: Mapping[str, list[str]] | None = None,
+) -> SubagentRouteDecision:
+    """Reject a non-deny decision that violates any active hard constraint."""
+    if constraints is None or constraints.is_empty or decision.action == "deny":
+        return decision
+    from omnigent.server.routing_constraints import validate_routing_decision
+
+    effective_harness = decision.harness or req.harness
+    effective_model = decision.model or req.requested_model or req.parent_model
+    check = validate_routing_decision(
+        harness=effective_harness,
+        model=effective_model,
+        constraints=constraints,
+        offered_candidates=offered_candidates,
+    )
+    if check.ok:
+        return decision
+    return SubagentRouteDecision(
+        action="deny",
+        rationale=check.error_message(),
+        raw_model=decision.raw_model or decision.model,
+        router_source=decision.router_source,
+    )
 
 
 async def _decide(
@@ -748,15 +1123,61 @@ async def _decide(
     catalog: Mapping[str, list[str]] | None,
     cross_harness: bool,
     *,
+    catalog_ordering: Mapping[str, bool] | None = None,
+    catalog_verified: Mapping[str, bool] | None = None,
+    pi_local_providers: Mapping[str, Sequence[str]] | None = None,
     gateway_backed: bool = True,
     allow_static_fallback: bool = True,
+    constraints: Any = None,
 ) -> SubagentRouteDecision:
     if req.fork:
-        return SubagentRouteDecision(
+        fork_decision = SubagentRouteDecision(
             action="allow",
             rationale="Fork keeps the parent's model; forks are not routed",
             model=req.parent_model,
         )
+        return _enforce_decision_constraints(req, fork_decision, constraints)
+
+    candidates = (
+        available_models
+        if available_models is not None
+        else candidate_models(
+            req.harness,
+            cross_harness=cross_harness,
+            catalog=catalog,
+            allow_static_fallback=allow_static_fallback,
+            gateway_backed=gateway_backed,
+        )
+    )
+
+    # Explicit model choices take precedence over automatic routing: validate
+    # and honor (or deny clearly) before consulting any routing backend.
+    if req.requested_model is not None:
+        explicit_decision = _resolve_explicit_requested_model(
+            req,
+            candidates,
+            available_models=available_models,
+            catalog=catalog,
+            catalog_verified=catalog_verified,
+            pi_local_providers=pi_local_providers,
+            cross_harness=cross_harness,
+            gateway_backed=gateway_backed,
+        )
+        return _enforce_decision_constraints(req, explicit_decision, constraints)
+
+    if constraints is not None and not constraints.is_empty and candidates:
+        from omnigent.server.routing_constraints import (
+            filter_eligible_candidates,
+            no_eligible_worker_error,
+        )
+
+        eligible_candidates, reject_reasons = filter_eligible_candidates(candidates, constraints)
+        if not eligible_candidates:
+            return SubagentRouteDecision(
+                action="deny",
+                rationale=no_eligible_worker_error(reject_reasons),
+            )
+        candidates = eligible_candidates
 
     # Always a task to score: a codex spawn with no prompt and no name routes
     # on the placeholder (see ``_routing_task``) so it lands on the router's
@@ -775,32 +1196,35 @@ async def _decide(
 
     backends = backends_from_caps(caps)
     if select_router(backends, gateway_backed=gateway_backed) is None:
-        return _unavailable_decision("no routing client configured")
-
-    candidates = (
-        available_models
-        if available_models is not None
-        else candidate_models(
-            req.harness,
-            cross_harness=cross_harness,
-            catalog=catalog,
-            allow_static_fallback=allow_static_fallback,
+        return _enforce_decision_constraints(
+            req, _unavailable_decision("no routing client configured"), constraints
         )
-    )
-    if not candidates:
-        return _unavailable_decision(f"no candidate models for harness {req.harness}")
 
-    # An explicit ``requested_model`` never short-circuits this call: the
-    # router's pick is the verdict, and the ask only decides how the rationale
-    # words it. Fail-open still preserves the ask — a router outage returns an
-    # allow with no model, the hook leaves ``tool_input`` untouched, and the
-    # spawn runs on exactly the model it named.
+    if not candidates:
+        return _enforce_decision_constraints(
+            req,
+            _unavailable_decision(f"no candidate models for harness {req.harness}"),
+            constraints,
+        )
+
     raised: str | None = None
     client: Any = backends.any()  # type: ignore[explicit-any]
     source: str | None = None
     result = None
+    from omnigent.server.smart_routing import catalog_worker_for_harness
+
+    ordering: dict[str, bool] = {}
+    if available_models is None and catalog_ordering:
+        for candidate in candidates:
+            worker = catalog_worker_for_harness(
+                catalog, candidate, allow_self=candidate == req.harness
+            )
+            if worker is not None:
+                ordering[candidate] = catalog_ordering.get(worker, True)
     try:
-        call = await route_with_fallback(backends, task, candidates, gateway_backed=gateway_backed)
+        call = await route_with_fallback(
+            backends, task, candidates, gateway_backed=gateway_backed, cost_ordered=ordering
+        )
     except Exception as exc:  # router outages are a normal path here
         _logger.warning(
             "route-subagent: router call failed for session=%s", session_id, exc_info=True
@@ -814,13 +1238,22 @@ async def _decide(
     else:
         if call is not None:
             result, client, source = call.result, call.client, call.source
+            raised = call.reason
     if result is None or not getattr(result, "model", None):
         detail = (
-            _opt_str(getattr(client, "last_error", None)) or raised or "router returned no verdict"
+            raised or _opt_str(getattr(client, "last_error", None)) or "router returned no verdict"
         )
-        return _unavailable_decision(detail)
+        return _enforce_decision_constraints(req, _unavailable_decision(detail), constraints)
 
-    return replace(_decision_from_result(req, result, candidates), router_source=source)
+    verdict_decision = replace(
+        _decision_from_result(req, result, candidates), router_source=source
+    )
+    return _enforce_decision_constraints(
+        req,
+        verdict_decision,
+        constraints,
+        offered_candidates=candidates,
+    )
 
 
 def _requested_match(req: SubagentRouteRequest, model: str | None) -> bool:
@@ -1174,11 +1607,13 @@ def _handler_factory(
                     _awaited(resolver(session_id, req)), loop
                 )
                 decision = future.result(timeout=request_timeout_s)
-            except Exception:  # never wedge the spawn path
+            except Exception:  # never wedge the spawn path; still enforce hard constraints
                 _logger.warning(
                     "route-subagent: resolver failed for session=%s", session_id, exc_info=True
                 )
-                decision = _unavailable_decision("routing endpoint failed")
+                decision = _enforce_decision_constraints(
+                    req, _unavailable_decision("routing endpoint failed"), req.constraints
+                )
             self._send(200, decision.to_payload())
 
         def _read_body(self) -> bytes:
@@ -1223,7 +1658,7 @@ def make_server_relay_resolver(
     """
 
     async def _resolve(session_id: str, req: SubagentRouteRequest) -> SubagentRouteDecision:
-        body = {
+        body: dict[str, Any] = {
             "harness": req.harness,
             "task_name": req.task_name,
             "task_description": req.task_description,
@@ -1232,6 +1667,10 @@ def make_server_relay_resolver(
             "parent_model": req.parent_model,
             "requested_model": req.requested_model,
         }
+        if req.constraints is not None:
+            body["routing_constraints"] = req.constraints.to_payload(
+                include_configured_harnesses=True
+            )
         try:
             resp = await server_client.post(
                 SERVER_ROUTE_PATH.format(session_id=session_id),
@@ -1240,14 +1679,22 @@ def make_server_relay_resolver(
             )
             resp.raise_for_status()
             payload = resp.json()
-        except Exception:  # server hop failures are expected
+        except Exception:  # server hop failures are expected; still enforce hard constraints
             _logger.warning(
                 "route-subagent: server relay failed for session=%s", session_id, exc_info=True
             )
-            return _unavailable_decision("routing server unreachable")
+            return _enforce_decision_constraints(
+                req, _unavailable_decision("routing server unreachable"), req.constraints
+            )
         if not isinstance(payload, dict):
-            return _unavailable_decision("unreadable verdict from routing server")
-        return SubagentRouteDecision.from_payload(payload)
+            return _enforce_decision_constraints(
+                req,
+                _unavailable_decision("unreadable verdict from routing server"),
+                req.constraints,
+            )
+        return _enforce_decision_constraints(
+            req, SubagentRouteDecision.from_payload(payload), req.constraints
+        )
 
     return _resolve
 
